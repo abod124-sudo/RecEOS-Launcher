@@ -58,6 +58,27 @@ pub async fn pick_linux_directory() -> Option<String> {
 }
 
 fn unbundle_environment(command: &mut Command) {
+    unbundle_environment_from(
+        command,
+        std::env::var_os("APPDIR")
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from),
+        std::env::vars_os(),
+    );
+}
+
+/// Removes what the AppImage runtime and its hooks set for this launcher's own
+/// bundled libraries. GStreamer 1.x reads the `_1_0` variants first: the media
+/// hook sets those, and Proton's winegstreamer then loaded the launcher's
+/// plugins (and their libraries) from the AppImage mount into Rec Room, where
+/// the anti-cheat guard reported each one as an unknown Linux library
+/// (seen 2026-12-01). Any other variable pointing into the mount goes too:
+/// path lists lose those entries, single values are removed.
+fn unbundle_environment_from(
+    command: &mut Command,
+    appdir: Option<PathBuf>,
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) {
     for key in [
         "LD_LIBRARY_PATH",
         "LD_PRELOAD",
@@ -71,14 +92,56 @@ fn unbundle_environment(command: &mut Command) {
         "GDK_PIXBUF_MODULEDIR",
         "WEBKIT_EXEC_PATH",
         "GST_PLUGIN_PATH",
+        "GST_PLUGIN_PATH_1_0",
         "GST_PLUGIN_SYSTEM_PATH",
+        "GST_PLUGIN_SYSTEM_PATH_1_0",
         "GST_PLUGIN_SCANNER",
+        "GST_PLUGIN_SCANNER_1_0",
+        "GST_PTP_HELPER",
+        "GST_PTP_HELPER_1_0",
+        "GST_REGISTRY",
+        "GST_REGISTRY_1_0",
+        "GST_REGISTRY_REUSE_PLUGIN_SCANNER",
         "QT_PLUGIN_PATH",
         "QT_QPA_PLATFORM_PLUGIN_PATH",
         "PYTHONHOME",
         "PYTHONPATH",
+        "APPDIR",
+        "APPIMAGE",
+        "ARGV0",
+        "OWD",
     ] {
         command.env_remove(key);
+    }
+    let Some(appdir) = appdir else { return };
+    let Some(mount) = appdir.to_str().map(|d| d.trim_end_matches('/').to_string()) else {
+        return;
+    };
+    if mount.is_empty() {
+        return;
+    }
+    for (key, value) in vars {
+        let explicit = command.get_envs().any(|(k, _)| k == key.as_os_str());
+        let Some(text) = value.to_str() else { continue };
+        if explicit || !text.contains(mount.as_str()) {
+            continue;
+        }
+        let inside = |p: &str| p == mount || p.starts_with(&format!("{mount}/"));
+        let kept: Vec<&str> = text
+            .split(':')
+            .filter(|p| !p.is_empty() && !inside(p))
+            .collect();
+        let joined = kept.join(":");
+        // A value naming a file in the mount another way ("--x=<mount>/lib").
+        let still = joined.contains(&format!("{mount}/")) || joined.ends_with(mount.as_str());
+        if !still && joined == text {
+            continue; // only a look-alike name ("<mount>x")
+        }
+        if kept.is_empty() || still {
+            command.env_remove(&key);
+        } else {
+            command.env(&key, joined);
+        }
     }
 }
 
@@ -604,8 +667,10 @@ impl Runtime {
             .map_err(|e| e.to_string())?,
         );
         self.expose_paths(&mut cmd, &[])?;
-        // AppImage sets these for its bundled GTK libraries; they must not
-        // leak into native Steam or the Steam Linux Runtime container.
+        // The AppImage's variables (its GTK, GStreamer and library paths)
+        // are already gone: system_command unbundles them. They must not leak
+        // into native Steam, the Steam Linux Runtime or the game. These go
+        // even outside an AppImage (a .deb started from a shell).
         for key in [
             "LD_LIBRARY_PATH",
             "LD_PRELOAD",
@@ -1620,6 +1685,60 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn appimage_media_paths_do_not_reach_the_game() {
+        let mount = PathBuf::from("/tmp/.mount_Rec.EOghgfEC");
+        let vars = [
+            (
+                "GST_PLUGIN_SYSTEM_PATH_1_0",
+                "/tmp/.mount_Rec.EOghgfEC/usr/lib/gstreamer-1.0",
+            ),
+            (
+                "GST_PLUGIN_SCANNER_1_0",
+                "/tmp/.mount_Rec.EOghgfEC/usr/lib/gst-plugin-scanner",
+            ),
+            (
+                "SOME_HOOK_LIB",
+                "/tmp/.mount_Rec.EOghgfEC/usr/lib/libgio-2.0.so.0",
+            ),
+            ("PATH", "/tmp/.mount_Rec.EOghgfEC/usr/bin:/usr/bin:/bin"),
+            (
+                "XDG_DATA_DIRS",
+                "/tmp/.mount_Rec.EOghgfEC/usr/share:/usr/share",
+            ),
+            ("NEAR_MISS", "/tmp/.mount_Rec.EOghgfECx/usr/lib"),
+            (
+                "STEAM_COMPAT_DATA_PATH",
+                "/tmp/.mount_Rec.EOghgfEC/kept-because-set",
+            ),
+            ("HOME", "/home/player"),
+        ]
+        .map(|(k, v)| (k.into(), v.into()));
+        let mut command = Command::new("proton");
+        command.env("STEAM_COMPAT_DATA_PATH", "/home/player/compat");
+        unbundle_environment_from(&mut command, Some(mount), vars);
+        let env: BTreeMap<_, _> = command.get_envs().collect();
+        let get = |k: &str| env.get(std::ffi::OsStr::new(k)).copied();
+        assert_eq!(get("GST_PLUGIN_SYSTEM_PATH_1_0"), Some(None));
+        assert_eq!(get("GST_PLUGIN_SCANNER_1_0"), Some(None));
+        assert_eq!(get("SOME_HOOK_LIB"), Some(None));
+        assert_eq!(get("APPDIR"), Some(None));
+        assert_eq!(
+            get("PATH"),
+            Some(Some(std::ffi::OsStr::new("/usr/bin:/bin")))
+        );
+        assert_eq!(
+            get("XDG_DATA_DIRS"),
+            Some(Some(std::ffi::OsStr::new("/usr/share")))
+        );
+        assert_eq!(get("NEAR_MISS"), None);
+        assert_eq!(
+            get("STEAM_COMPAT_DATA_PATH"),
+            Some(Some(std::ffi::OsStr::new("/home/player/compat")))
+        );
+        assert_eq!(get("HOME"), None);
     }
 
     #[test]
