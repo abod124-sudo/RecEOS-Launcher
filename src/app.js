@@ -12155,6 +12155,16 @@ async function loadRoomPhotos(roomId, append = false) {
   const photosGrid = $('roomsDetailPhotosGrid');
   const photosEmpty = $('roomsDetailPhotosEmpty');
   if (!photosGrid) return;
+  // Rec Room's own rooms on Rec EOS have no id here (the game numbers them),
+  // so there is nothing to look photos up by.
+  if (roomId == null && activeNetwork === 'receos') {
+    if (append) return;
+    ++roomPhotosSeq;
+    roomPhotosHasMore = false;
+    photosGrid.innerHTML = '';
+    if (photosEmpty) { photosEmpty.textContent = 'No photos yet.'; photosEmpty.style.display = 'block'; }
+    return;
+  }
   // Only a scroll-triggered page waits its turn; a new room starts over.
   if (append && roomPhotosLoading) return;
   const seq = append ? roomPhotosSeq : ++roomPhotosSeq;

@@ -299,7 +299,11 @@ pub async fn fetch_rooms(app: tauri::AppHandle, args: Value) -> Value {
         // are applied there over every room rather than over one API page.
         Network::Vanilla => return vanilla::fetch_rooms(skip, take, &query, &tag, sort_by).await,
         Network::Stella => return crate::stella_api::fetch_rooms(&app, skip, take, &query, &tag, sort_by).await,
-        Network::RecEos => return crate::receos_api::fetch_rooms(skip, take, &query, &tag, sort_by).await,
+        Network::RecEos => {
+            // Rec Room's own rooms show their pictures from the installed game.
+            let images = crate::receos::client_dir(&app).join("UserData").join("RecEOS-images");
+            return crate::receos_api::fetch_rooms(skip, take, &query, &tag, sort_by, Some(&images)).await;
+        }
         Network::Radium => {}
     }
 

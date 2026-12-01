@@ -240,7 +240,7 @@ fn files_to_fetch(client_dir: &Path, release: &Release) -> Vec<ReleaseFile> {
         .collect()
 }
 
-fn client_dir(app: &tauri::AppHandle) -> PathBuf {
+pub(crate) fn client_dir(app: &tauri::AppHandle) -> PathBuf {
     let cfg = config::current(app);
     PathBuf::from(config::get_client_dir_for(app, &cfg, Network::RecEos))
 }

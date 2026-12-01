@@ -7,6 +7,7 @@
 //! player's rooms and photos by username, and its player search has no ids, so
 //! a Rec EOS player's `id` in the page is their username.
 
+use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -198,7 +199,7 @@ fn photo_row(p: &Value) -> Value {
 /// otherwise most cheered. A tag is searched
 /// for like text (the API's search covers names, descriptions and tags) and
 /// then checked against each room's tags.
-pub async fn fetch_rooms(skip: i64, take: i64, query: &str, tag: &str, sort_by: i64) -> Value {
+pub async fn fetch_rooms(skip: i64, take: i64, query: &str, tag: &str, sort_by: i64, images: Option<&Path>) -> Value {
     let query = query.trim();
     let tag = tag.trim().to_lowercase();
     let q = if query.is_empty() { tag.as_str() } else { query };
@@ -211,11 +212,22 @@ pub async fn fetch_rooms(skip: i64, take: i64, query: &str, tag: &str, sort_by: 
     if tag.is_empty() || query.is_empty() {
         return match paged("/web/community/rooms", &params, skip, take, ROOMS_PAGE).await {
             Ok((rows, more)) => {
-                let rows: Vec<Value> = rows
+                let mut rows: Vec<Value> = rows
                     .iter()
                     .filter(|r| tag.is_empty() || tags_of(r).iter().any(|t| t.eq_ignore_ascii_case(&tag)))
                     .map(room_row)
                     .collect();
+                // Rec Room's own rooms with people in them go on the first
+                // page (not under a tag or Newest: they have neither).
+                if skip <= 0 && tag.is_empty() && sort_by != 1 {
+                    let mut busy = busy_built_in(query, images).await;
+                    busy.append(&mut rows);
+                    rows = busy;
+                    if sort_by == 5 {
+                        // Most players: one order over both (stable, so ties keep the server's).
+                        rows.sort_by_key(|r| std::cmp::Reverse(r["LivePlayers"].as_i64().unwrap_or(0)));
+                    }
+                }
                 envelope(rows, skip, more)
             }
             Err(e) => json!({ "success": false, "error": e }),
@@ -236,6 +248,83 @@ pub async fn fetch_rooms(skip: i64, take: i64, query: &str, tag: &str, sort_by: 
         }
         Err(e) => json!({ "success": false, "error": e }),
     }
+}
+
+/// Rec Room's own rooms (the server's `BUILT_IN_ROOMS`, less dorms and the
+/// first-run rooms) as the game names them, which is also their picture's
+/// file name in the game's `UserData/RecEOS-images`.
+const BUILT_IN_ROOMS: &[&str] = &[
+    "RecCenter", "3DCharades", "Legacy3DCharades", "TheInkSpace", "DiscGolfLake", "DiscGolfPropulsion",
+    "Dodgeball", "Paddleball", "Paintball", "PaintballVR", "GoldenTrophy", "TheRiseofJumbotron", "CrimsonCauldron",
+    "IsleOfLostSkulls", "Soccer", "LaserTag", "LaserTagCyberJunk", "RecRoyaleSquads", "RecRoyaleSolos", "Lounge",
+    "PerformanceHall", "MakerRoom", "Park", "River", "Homestead", "Quarry", "Clearcut", "Spillway", "Lake",
+    "PropulsionTestRange", "Gym", "Stadium", "Hangar", "CyberJunkCity", "DodgeballVR", "Crescendo", "Bowling",
+    "BowlingAlley", "AnimationRecordingStudio", "StuntRunner", "StuntRunnerBaseRoom", "ARRoom", "PaintballRiver",
+    "PaintballHomestead", "PaintballQuarry", "PaintballClearcut", "PaintballSpillway", "PaintballDriveIn", "DriveIn",
+    "RecRally", "GoldenTrophyExtreme", "TheRiseofJumbotronExtreme", "CrimsonCauldronExtreme",
+    "IsleOfLostSkullsExtreme", "CrescendoExtreme",
+];
+
+/// Largest room picture read from the game folder (they are about 125 KB).
+const MAX_ROOM_IMAGE: u64 = 512 * 1024;
+
+/// A built-in room's picture from the installed game, as a data URL; the
+/// Rec EOS pattern when the game isn't installed or has no picture for it.
+fn built_in_image(images: Option<&Path>, name: &str) -> String {
+    use base64::Engine as _;
+    for (ext, mime) in [("jpg", "image/jpeg"), ("png", "image/png")] {
+        let Some(path) = images.map(|d| d.join(format!("{name}.{ext}"))) else { break };
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        if !meta.is_file() || meta.len() > MAX_ROOM_IMAGE {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(&path) {
+            return format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
+        }
+    }
+    "./assets/receos-pattern.jpg".into()
+}
+
+/// One of Rec Room's own rooms as a room row. No id (the game numbers them
+/// itself), so PLAY goes by name, as for any room.
+fn built_in_row(name: &str, players: i64, images: Option<&Path>) -> Value {
+    json!({
+        "RoomId": Value::Null,
+        "Name": name,
+        "Description": "One of Rec Room's own rooms.",
+        "ImageName": "",
+        "ThumbUrl": built_in_image(images, name),
+        "CreatorUsername": "Coach",
+        "CreatorDisplayName": "Coach",
+        "CreatorPlayerId": Value::Null,
+        "CreatorAvatarUrl": "",
+        "LivePlayers": players,
+        "BuiltIn": true,
+        "Tags": [],
+        "Accessibility": "",
+    })
+}
+
+/// Rec Room's own rooms with players in a public copy now
+/// (`/web/community/builtin`, which counts no private copies and no dorms),
+/// busiest first, matching a search by name. None when the server doesn't say.
+async fn busy_built_in(query: &str, images: Option<&Path>) -> Vec<Value> {
+    let Ok(body) = get_json("/web/community/builtin").await else { return Vec::new() };
+    let query = query.trim().trim_start_matches('^').to_lowercase();
+    body["items"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|it| {
+                    let players = it["players"].as_i64().filter(|n| *n > 0)?;
+                    let key = it["name"].as_str()?;
+                    let name = BUILT_IN_ROOMS.iter().find(|n| n.eq_ignore_ascii_case(key))?;
+                    (query.is_empty() || name.to_lowercase().contains(&query)).then(|| built_in_row(name, players, images))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The tag rail: the tags on the most popular rooms.
@@ -445,6 +534,24 @@ mod tests {
         assert_eq!(image_url("DefaultProfileImage"), "");
         assert_eq!(image_url(""), "");
         assert_eq!(image_url("../../admin/secret-file-name"), "");
+    }
+
+    #[test]
+    fn a_built_in_room_row_uses_the_games_picture() {
+        let dir = std::env::temp_dir().join(format!("receos-room-images-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("RecCenter.jpg"), [0xFF, 0xD8, 0xFF]).unwrap();
+        let row = built_in_row("RecCenter", 3, Some(&dir));
+        assert_eq!(row["Name"], "RecCenter");
+        assert_eq!(row["LivePlayers"], 3);
+        assert_eq!(row["RoomId"], Value::Null);
+        assert_eq!(row["ThumbUrl"], "data:image/jpeg;base64,/9j/");
+        // No picture (or no game): the Rec EOS pattern, never a web address.
+        assert_eq!(built_in_row("Paintball", 1, Some(&dir))["ThumbUrl"], "./assets/receos-pattern.jpg");
+        assert_eq!(built_in_row("Paintball", 1, None)["ThumbUrl"], "./assets/receos-pattern.jpg");
+        std::fs::remove_dir_all(&dir).ok();
+        // Dorms are never one of these.
+        assert!(!BUILT_IN_ROOMS.iter().any(|n| n.eq_ignore_ascii_case("dorm") || n.eq_ignore_ascii_case("dormroom")));
     }
 
     #[test]
