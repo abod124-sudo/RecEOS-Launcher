@@ -19,7 +19,14 @@ tauri-plugin-shell = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", features = ["stream", "json", "multipart", "gzip", "brotli"] }
+# rustls instead of Windows' own TLS (SChannel): SChannel trusts only the roots
+# Windows has installed, and a PC whose root updates are off or broken lacks
+# the newer ones Cloudflare serves (GTS Root R4, ISRG Root X2). The browser
+# still opens rec-eos.com (it has its own list) while every launcher request
+# failed with "error sending request". Both root sets: the bundled Mozilla
+# list for those PCs, the Windows store for an antivirus or company proxy
+# that inspects HTTPS with its own root.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots", "charset", "http2", "macos-system-configuration", "stream", "json", "multipart", "gzip", "brotli"] }
 tokio = { version = "1", features = ["full"] }
 zip = "2"
 # The per-file checksums "Verify game files" compares against (verify.rs):
@@ -31,7 +38,7 @@ flate2 = "1"
 regex = "1"
 futures-util = "0.3"
 # Stella's notification hub (friends' presence) is a SignalR websocket.
-tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
 # Integrity checks on the two things this launcher downloads and then executes:
 # the game client zip and its own installer. See download.rs / updater.rs.
 sha2 = "0.10"
