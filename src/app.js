@@ -2352,6 +2352,10 @@ function showSettingsSection(name, { focus = false } = {}) {
     const on = page.id === `setpage-${settingsSection}`;
     page.hidden = !on;
     page.classList.toggle('active', on);
+    // Marks a page switched to, so a skin can play its entrance only then,
+    // not again (on top of the tab's own) each time Settings is opened.
+    if (on && changed) page.classList.add('is-entering');
+    else page.classList.remove('is-entering');
   });
   if (changed) {
     // A menu or the tint picker open on the page being left goes with it.
@@ -2437,6 +2441,12 @@ $('btnVanillaSupport')?.addEventListener('click', () => window.radium?.openUrl(V
 
 document.querySelectorAll('.settings-nav-btn').forEach(btn => {
   btn.addEventListener('click', () => showSettingsSection(btn.dataset.section));
+});
+// Played once: left on, it would replay whenever the Settings tab is shown.
+document.querySelectorAll('.settings-page').forEach(page => {
+  const done = (e) => { if (e.target === page) page.classList.remove('is-entering'); };
+  page.addEventListener('animationend', done);
+  page.addEventListener('animationcancel', done);
 });
 
 // ── Home layout and banner (Settings → Home) ────────────────────────────

@@ -395,7 +395,6 @@
 @keyframes glassTabIn {
   from { transform: translateY(8px); }
 }
-
 /* ── Menus ────────────────────────────────────────────────────── */
 :root body.glass-enabled .network-menu .nav-btn,
 :root body.glass-enabled .manage-menu .manage-item {
@@ -1364,6 +1363,8 @@
   top: -3px;
 }
 :root body.glass-enabled.glass-enabled .nav-btn:hover { transform: none !important; }
+/* A pressed tab is hovered too, so the rule above cancelled its press. */
+:root body.glass-enabled.glass-enabled .nav-btn:active { transform: scale(0.97) !important; }
 :root body.glass-enabled .room-card-media { border-radius: 0; }
 :root body.glass-enabled .room-card-image { transition: transform 0.5s var(--lg-ease); }
 :root body.glass-enabled .room-card:hover .room-card-image { transform: scale(1.05); }

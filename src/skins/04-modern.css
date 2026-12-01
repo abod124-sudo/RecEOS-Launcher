@@ -422,6 +422,17 @@ body:is(.theme-neondark, .theme-modernlight, .theme-moderngreen,
     animation: sk-shimmer 1.4s linear infinite;
   }
 
+  /* Settings: the section list moves as the sidebar tabs do, and a
+     section switched to rises in like a tab. */
+  & .settings-nav-btn {
+    transition: background-color 0.25s cubic-bezier(0.16, 1, 0.3, 1),
+                color 0.25s cubic-bezier(0.16, 1, 0.3, 1),
+                box-shadow 0.25s cubic-bezier(0.16, 1, 0.3, 1),
+                transform 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  & .settings-nav-btn:hover { transform: translateX(4px); }
+  & .settings-page.is-entering { animation: sk-tab-in 0.35s cubic-bezier(0.16, 1, 0.3, 1) backwards; }
+
   /* Views that appear inside a tab: room and profile detail. */
   & :is(#roomsDetailView, #peopleDetailView):not(.hidden) {
     animation: sk-tab-in 0.35s cubic-bezier(0.16, 1, 0.3, 1) backwards;
