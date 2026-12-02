@@ -330,7 +330,7 @@ async fn try_piece(shared: &Shared, i: usize) -> Result<PieceEnd, TryError> {
         .header(reqwest::header::IF_RANGE, shared.etag.clone());
     let response = match tokio::time::timeout(RESPONSE_TIMEOUT, req.send()).await {
         Err(_) => return Err(TryError::Retry("The download server did not respond.".into())),
-        Ok(Err(e)) => return Err(TryError::Retry(format!("Download request failed: {e}"))),
+        Ok(Err(e)) => return Err(TryError::Retry(format!("Download request failed: {}", crate::net_error::describe(&e)))),
         Ok(Ok(r)) => r,
     };
     let status = response.status();

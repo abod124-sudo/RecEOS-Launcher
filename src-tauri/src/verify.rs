@@ -899,7 +899,7 @@ async fn repair_by_stream(
     )
     .await
     .map_err(|_| "The download server did not respond. Try again later.".to_string())?
-    .map_err(|e| format!("Couldn't reach the download server: {}", e))?;
+    .map_err(|e| format!("Couldn't reach the download server: {}", crate::net_error::describe(&e)))?;
     if !response.status().is_success() {
         return Err(format!("The download server answered {}.", response.status()));
     }
@@ -1051,7 +1051,7 @@ async fn probe_ranges(http: &reqwest::Client, url: &str, user_agent: &'static st
     )
     .await
     .map_err(|_| "The download server did not respond. Try again later.".to_string())?
-    .map_err(|e| format!("Couldn't reach the download server: {}", e))?;
+    .map_err(|e| format!("Couldn't reach the download server: {}", crate::net_error::describe(&e)))?;
     if response.status() != reqwest::StatusCode::PARTIAL_CONTENT
         || download::parse_content_range_start(response.headers()) != Some(0)
     {
@@ -1080,7 +1080,7 @@ async fn fetch_range(http: &reqwest::Client, zip: &RemoteZip, start: u64, len: u
     )
     .await
     .map_err(|_| "The download server stopped responding.".to_string())?
-    .map_err(|e| format!("Download request failed: {}", e))?;
+    .map_err(|e| format!("Download request failed: {}", crate::net_error::describe(&e)))?;
     let headers = response.headers();
     if response.status() != reqwest::StatusCode::PARTIAL_CONTENT
         || download::parse_content_range_start(headers) != Some(start)

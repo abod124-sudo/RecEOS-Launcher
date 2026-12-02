@@ -839,7 +839,10 @@ async fn send(app: tauri::AppHandle, report: Report) -> Result<Sent, String> {
             if e.is_timeout() {
                 "The report server took too long to answer. Check your connection and try again.".to_string()
             } else {
-                "Couldn't reach the report server. Check your connection and try again.".to_string()
+                format!(
+                    "Couldn't reach the report server ({}). Check your connection and try again.",
+                    crate::net_error::cause(&e)
+                )
             }
         })?;
     let status = response.status();

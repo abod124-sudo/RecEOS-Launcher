@@ -909,7 +909,7 @@ async fn download_client_impl(
             tokio::time::timeout(RESPONSE_TIMEOUT, req.send())
                 .await
                 .map_err(|_| "The download server did not respond. Try again later.".to_string())?
-                .map_err(|e| format!("Download request failed: {}", e))
+                .map_err(|e| format!("Download request failed: {}", crate::net_error::describe(&e)))
         }
     };
 
