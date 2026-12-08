@@ -111,7 +111,7 @@ pub(crate) struct Release {
 /// The file names the mod's own updater (`Updater.AllowedFiles`) may write.
 /// A release naming anything else is refused whole, as the mod refuses it.
 pub(crate) fn allowed_file(path: &str) -> bool {
-    const PATTERNS: [&str; 7] = [
+    const PATTERNS: [&str; 8] = [
         r"^BepInEx/plugins/RecEOS\.dll$",
         r"^UserLibs/[^/]+\.dll$",
         r"^UserData/RecEOS-images/[^/]+$",
@@ -119,6 +119,8 @@ pub(crate) fn allowed_file(path: &str) -> bool {
         r"^RecEOS-THIRD-PARTY-NOTICES\.txt$",
         r"^Play\.bat$",
         r"^Play (Screen Mode|VR)\.bat$",
+        // The per-build VM interpreter KoiVM method virtualization ships beside the mod (Updater.AllowedFiles).
+        r"^BepInEx/plugins/KoiVM\.Runtime\.dll$",
     ];
     let plain = !path.is_empty()
         && !path.contains(['\\', ':'])
@@ -611,11 +613,14 @@ mod tests {
             "RecEOS-README.txt",
             "Play VR.bat",
             "Play Screen Mode.bat",
+            "BepInEx/plugins/KoiVM.Runtime.dll",
         ] {
             assert!(allowed_file(ok), "{ok}");
         }
         for bad in [
             "BepInEx/plugins/Other.dll",
+            "BepInEx/plugins/KoiVM.Runtime.dll.exe",
+            "BepInEx/core/KoiVM.Runtime.dll",
             "BepInEx/core/BepInEx.Core.dll",
             "version.dll",
             "RecRoom.exe",
