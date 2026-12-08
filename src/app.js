@@ -270,6 +270,25 @@ function networkInfo(name = activeNetwork) {
   return NETWORKS[name] || NETWORKS.receos;
 }
 
+/// The network's name as a sentence writes it ("Rec EOS", "Radium"). The label is
+/// shouted ("REC EOS"), and lowercasing all but its first letter gave "Rec eos".
+const NETWORK_NAMES = { receos: 'Rec EOS', radium: 'Radium', vanilla: 'Vanilla', stella: 'Stella' };
+function networkName(name = activeNetwork) {
+  if (NETWORK_NAMES[name]) return NETWORK_NAMES[name];
+  const l = networkInfo(name).label;
+  return l.charAt(0) + l.slice(1).toLowerCase();
+}
+
+/// Warning pop-ups are written once for every network: the parts that name the
+/// network (data-net-name) or what it installs (data-net-patch*) are filled in
+/// as the pop-up opens. Rec EOS installs a mod; the others ship custom patches.
+function fillNetworkNames(root) {
+  const mod = activeNetwork === 'receos';
+  root.querySelectorAll('[data-net-name]').forEach((el) => { el.textContent = networkName(); });
+  root.querySelectorAll('[data-net-patch]').forEach((el) => { el.textContent = mod ? 'mod' : 'custom patches'; });
+  root.querySelectorAll('[data-net-patch-game]').forEach((el) => { el.textContent = mod ? 'a game mod' : 'custom game patches'; });
+}
+
 /// Install directories are per-network: Radium's lives on the flat
 /// `config.installDir`, Vanilla's on `config.vanilla.installDir`. Every read
 /// and write has to go through these two helpers — touching the flat field
@@ -5109,7 +5128,7 @@ $('btnUninstall')?.addEventListener('click', () => {
   }
   const label = networkInfo().label;
   const question = $('uninstallQuestion');
-  if (question) question.textContent = `Are you sure you want to uninstall the ${label.charAt(0)}${label.slice(1).toLowerCase()} client?`;
+  if (question) question.textContent = `Are you sure you want to uninstall the ${networkName()} client?`;
   // Offered only when there is an exclusion to remove, and ticked: a folder
   // left excluded with nothing in it is one Defender never scans again.
   const avRow = $('uninstallAvRow');
@@ -7393,6 +7412,7 @@ const modalCloseTokens = new WeakMap();
 /// Show a dialog, cancelling any close still in flight.
 function showModal(modal) {
   if (!modal) return;
+  fillNetworkNames(modal);
   if (revealOnModal) {
     revealOnModal = false;
     window.radium?.showLauncher();
