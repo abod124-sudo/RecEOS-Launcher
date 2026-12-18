@@ -340,6 +340,15 @@ pub const SIGNED_OUT_ERROR: &str = "Signed out of Stella.";
 /// frontend matches on it to say how to make one (play Stella once).
 pub const NO_ACCOUNT: &str = "This Steam account has no Stella account yet.";
 
+/// What a sign-in answers when Stella turns the launcher away on purpose. Since
+/// its 2026-12 build (`ver` 20250410.01), Stella's sign-in also wants an
+/// anti-cheat report signed by its game, and answers "account creation
+/// blocked: …" without one. The launcher doesn't fake that report, so it can't
+/// sign in, and the frontend matches on this to say so. PLAY is unaffected: the
+/// game signs itself in.
+pub const BLOCKED: &str =
+    "Stella now lets only its own game sign in, so the launcher can't show your rooms, people or friends. PLAY still works.";
+
 /// Whether the page has Stella picked ([`stella_set_in_use`]). Half of
 /// [`in_use`]; the window being on screen is the other.
 ///
@@ -479,6 +488,7 @@ pub async fn stella_login() -> Result<Value, String> {
     }
     set_signed_out(false);
     forget_no_account();
+    forget_blocked();
     forget_session();
     let player = me().await?;
     prefetch_rooms();
@@ -541,6 +551,7 @@ pub async fn stella_use_account(account_id: i64) -> Result<Value, String> {
     {
         let _guard = login_lock().lock().await;
         forget_no_account();
+        forget_blocked();
         let session = login(Some(account_id)).await?;
         save_chosen_account(account_id);
         set_signed_out(false);
@@ -629,6 +640,38 @@ fn forget_no_account() {
     if let Ok(mut at) = NO_ACCOUNT_AT.lock() {
         *at = None;
     }
+}
+
+/// When Stella last answered a sign-in with [`BLOCKED`]. Until
+/// [`BLOCKED_RECHECK`] has passed, a sign-in answers that without asking:
+/// every list on screen and the friends hub ask for one in turn, which came to
+/// a refused sign-in every two seconds. LOG IN still asks at once.
+static BLOCKED_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+const BLOCKED_RECHECK: Duration = Duration::from_secs(30 * 60);
+
+fn blocked_recently() -> bool {
+    BLOCKED_AT
+        .lock()
+        .ok()
+        .and_then(|at| *at)
+        .is_some_and(|at| at.elapsed() < BLOCKED_RECHECK)
+}
+
+fn note_blocked() {
+    if let Ok(mut at) = BLOCKED_AT.lock() {
+        *at = Some(std::time::Instant::now());
+    }
+}
+
+fn forget_blocked() {
+    if let Ok(mut at) = BLOCKED_AT.lock() {
+        *at = None;
+    }
+}
+
+/// Whether a refused sign-in's reason is Stella turning non-game clients away.
+fn is_blocked_reason(reason: &str) -> bool {
+    reason.trim_start().to_ascii_lowercase().starts_with("account creation blocked")
 }
 
 /// The accounts in a lookup's answer, each once. Rows without an account id
@@ -1251,7 +1294,7 @@ async fn login_as(device: &str, want: Option<i64>) -> Result<Session, String> {
         ("platform_id", &steam_id),
         ("device_id", device),
         ("device_class", "2"),
-        ("ver", "20240418"),
+        ("ver", "20250410.01"),
         ("cid", "13735"),
         ("asid", &asid),
         ("locale", "en"),
@@ -1312,6 +1355,9 @@ async fn login_as(device: &str, want: Option<i64>) -> Result<Session, String> {
                     reason.unwrap_or("none given"),
                 ),
             );
+            if reason.is_some_and(is_blocked_reason) {
+                return BLOCKED.to_string();
+            }
             let message = match reason {
                 Some(reason) => format!("Stella sign-in was refused ({}).", reason.chars().take(200).collect::<String>()),
                 None => "Stella sign-in returned no token.".to_string(),
@@ -1374,12 +1420,19 @@ pub(crate) async fn ensure_session() -> Result<(String, i64), String> {
     if no_account_recently() {
         return Err(NO_ACCOUNT.into());
     }
+    // Turned away a moment ago: not asked again yet (see BLOCKED_AT).
+    if blocked_recently() {
+        return Err(BLOCKED.into());
+    }
 
     let session = match login(None).await {
         Ok(session) => session,
         Err(e) => {
             if e == NO_ACCOUNT {
                 note_no_account();
+            }
+            if e == BLOCKED {
+                note_blocked();
             }
             return Err(e);
         }
@@ -3330,6 +3383,16 @@ mod tests {
         assert!(is_device_rejection(b"Platform Verification Failed"));
         assert!(!is_device_rejection(br#"{"error":"access_denied","error_description":"missing fields"}"#));
         assert!(!is_device_rejection(b"<html>Sorry, you have been blocked</html>"));
+    }
+
+    /// Stella turning the launcher away is told apart from other refusals.
+    /// Both reasons it gave on 2026-12-18 (old `ver`, then the new one).
+    #[test]
+    fn a_blocked_sign_in_is_recognised() {
+        assert!(is_blocked_reason("account creation blocked: Please update stella"));
+        assert!(is_blocked_reason("Account Creation Blocked: something else"));
+        assert!(!is_blocked_reason("invalid_grant"));
+        assert!(!is_blocked_reason("platform verification failed"));
     }
 
     /// Only a plain positive number reaches an API path.
