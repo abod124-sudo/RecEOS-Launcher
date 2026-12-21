@@ -518,6 +518,7 @@ function withoutBackdrop(cfg) {
     receosCheckLoader: () => invoke('receos_check_loader'),
     receosSetAsideStrays: (resetBepinex) => invoke('receos_set_aside_strays', { resetBepinex }),
     receosBepinexStarted: (sinceMs) => invoke('receos_bepinex_started', { sinceMs }),
+    receosLoaderDiagnosis: () => invoke('receos_loader_diagnosis'),
     // These take an explicit network: Settings lists every network's install
     // folder at once, so it has to address the inactive ones too.
     openClientFolder: (network = activeNetwork) => invoke('open_client_folder', { network }),
@@ -4724,6 +4725,7 @@ async function watchReceosLoader(launchedAt) {
     await sleep(3000);
     if (seq !== receosWatchSeq) return;
     const s = await check();
+    if (s?.started) receosLoaderFailures = 0;
     if (!s || s.started) return;
     const secs = (Date.now() - launchedAt) / 1000;
     if (!s.running) {
@@ -4736,14 +4738,68 @@ async function watchReceosLoader(launchedAt) {
   }
 }
 
+let receosLoaderFailures = 0;
+
 function flagReceosLoader(stillRunning) {
   if (receosResetNeeded) return;
   receosResetNeeded = true;
+  receosLoaderFailures++;
   addLog("Rec EOS didn't load into the game: its loader (BepInEx) never started, so the game ran as plain Rec Room. "
     + 'The next PLAY resets the loader first.', 'error', 'game');
-  toast(stillRunning
+  const generic = stillRunning
     ? "Rec EOS didn't load into the game. Close it and press PLAY again: the launcher fixes the loader first."
-    : "Rec EOS didn't load into the game. Press PLAY again: the launcher fixes the loader first.", 'error', 9000);
+    : "Rec EOS didn't load into the game. Press PLAY again: the launcher fixes the loader first.";
+  diagnoseReceosLoader()
+    .then(reason => toast(reason ? `Rec EOS didn't load into the game. ${reason}` : generic, 'error', reason ? 15000 : 9000))
+    .catch(() => toast(generic, 'error', 9000));
+}
+
+/// Why the loader may not have started, from what the launcher can see: each
+/// finding goes to the log (and so into a bug report), and the likeliest one
+/// is returned for the player, or null when nothing stands out. A reset alone
+/// fixes a broken cache; it can't fix something on the PC that blocks the
+/// loader, which players then only "fixed" by uninstalling (2026-12-21).
+async function diagnoseReceosLoader() {
+  // Linux (Proton): no antivirus or Controlled folder access to look at (the
+  // backend says "unknown" for them), and the launcher sets Wine's
+  // version=n,b itself; a loader file gone or steam_appid.txt missing still
+  // count.
+  const linux = platformCapabilities.linux;
+  const [d, avs] = await Promise.all([
+    window.radium?.receosLoaderDiagnosis().catch(() => null),
+    linux ? [] : window.radium?.detectAntivirus().catch(() => []),
+  ]);
+  if (!d) return null;
+  const folder = d.clientDir;
+  const others = (avs || []).filter(av => !av.isDefender).map(av => av.name);
+  const findings = [];
+  if (d.loaderProblem && linux) {
+    findings.push(`${d.loaderProblem} after the game started. Press PLAY: the launcher puts the file back first.`);
+  } else if (d.loaderProblem) {
+    findings.push(`${d.loaderProblem} after the game started: ${others.length ? others.join(', ') : 'an antivirus'} most likely removed it. `
+      + `Add the folder ${folder} as an exception in ${others.length ? others.join(' and ') : 'your antivirus'}, then press PLAY (the launcher puts the file back).`);
+  }
+  if (others.length && !d.loaderProblem) {
+    findings.push(`${others.join(' and ')} may be stopping Rec EOS's loader (version.dll) from loading. `
+      + `Add the folder ${folder} as an exception in ${others.length > 1 ? 'each of them' : others[0]}, then press PLAY.`);
+  }
+  if (d.controlledFolderAccess === true) {
+    findings.push("Windows' Controlled folder access is on and can stop the game from writing its files. In Windows Security, open "
+      + 'Virus & threat protection > Manage ransomware protection > Allow an app through Controlled folder access, add RecRoom.exe from '
+      + `${folder}, then press PLAY.`);
+  }
+  if (!d.steamAppId) {
+    findings.push('steam_appid.txt is missing from the game folder, so Steam starts its own Rec Room instead. Use Verify Files, then press PLAY.');
+  }
+  for (const f of findings) addLog(`Loader check: ${f}`, 'warn', 'game');
+  if (!findings.length) {
+    addLog(`Loader check: loader files in place, Doorstop on, steam_appid.txt there`
+      + (linux ? '' : `, no third-party antivirus seen, Controlled folder access ${d.controlledFolderAccess === false ? 'off' : 'unknown'}`)
+      + `; BepInEx ${d.everStarted ? 'has started in this folder before' : 'has never started in this folder'}.`, 'info', 'game');
+    // Twice in a row with nothing to point at: a report is what can find it.
+    return receosLoaderFailures >= 2 ? 'Nothing the launcher can see explains it: please send a bug report from the launcher so we can look.' : null;
+  }
+  return findings[0];
 }
 
 /// Rec EOS, before every launch: is the BepInEx loader whole? Without it

@@ -284,6 +284,77 @@ pub fn loader_problem(client_dir: &str) -> Option<String> {
     None
 }
 
+/// After a launch BepInEx never started in (the game ran as plain Rec Room):
+/// what can be seen from outside, so the player is told the likely reason
+/// instead of only "it didn't load". Read after the game closed, so a loader
+/// file an antivirus took while the game started shows as missing here.
+///
+/// `{ clientDir, loaderProblem, steamAppId, controlledFolderAccess, everStarted }`:
+/// `loaderProblem` as [`loader_problem`] words it (or null), `steamAppId`
+/// whether `steam_appid.txt` is there (without it Steam restarts the game as
+/// its own Rec Room), `controlledFolderAccess` Windows' ransomware protection
+/// (true on, false off, null unknown), `everStarted` whether BepInEx has ever
+/// written a log in this folder.
+#[tauri::command]
+pub async fn receos_loader_diagnosis(app: tauri::AppHandle) -> Value {
+    let dir = client_dir(&app);
+    let check = dir.clone();
+    let (problem, steam_app_id, ever_started) = tokio::task::spawn_blocking(move || {
+        let problem = loader_problem(&check.to_string_lossy());
+        let steam = std::fs::read_to_string(check.join("steam_appid.txt")).is_ok_and(|t| !t.trim().is_empty());
+        let ever = std::fs::read_dir(check.join("BepInEx"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().to_ascii_lowercase().starts_with("logoutput.log"));
+        (problem, steam, ever)
+    })
+    .await
+    .unwrap_or((None, true, true));
+    json!({
+        "clientDir": dir.to_string_lossy(),
+        "loaderProblem": problem,
+        "steamAppId": steam_app_id,
+        "controlledFolderAccess": controlled_folder_access().await,
+        "everStarted": ever_started,
+    })
+}
+
+/// Windows Security's Controlled folder access (ransomware protection): when
+/// on, programs it doesn't know can't write in the folders it guards, and the
+/// loader can't write its files there. None when it can't be told (not
+/// Windows, Defender not the antivirus, or no answer within 10 s).
+async fn controlled_folder_access() -> Option<bool> {
+    #[cfg(target_os = "windows")]
+    {
+        let run = tokio::process::Command::new(crate::defender::get_powershell_path())
+            .args(["-NoProfile", "-NonInteractive", "-Command", "(Get-MpPreference -ErrorAction Stop).EnableControlledFolderAccess"])
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .kill_on_drop(true)
+            .output();
+        let out = tokio::time::timeout(Duration::from_secs(10), run).await.ok()?.ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        controlled_folder_access_from(&String::from_utf8_lossy(&out.stdout))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// `EnableControlledFolderAccess` as Get-MpPreference prints it: 1 on (blocks
+/// writes), 0 off, 2 audit only, 3 and 4 the disk-sector-only modes (files are
+/// left alone).
+fn controlled_folder_access_from(out: &str) -> Option<bool> {
+    match out.trim().parse::<u32>().ok()? {
+        1 => Some(true),
+        0 | 2 | 3 | 4 => Some(false),
+        _ => None,
+    }
+}
+
 /// `enabled = true` under `[General]` (Doorstop's default when the key is absent).
 fn doorstop_enabled(ini: &str) -> bool {
     let mut section = String::new();
@@ -533,6 +604,16 @@ pub async fn receos_server_status() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controlled_folder_access_is_read_from_get_mppreference() {
+        assert_eq!(controlled_folder_access_from("1\r\n"), Some(true));
+        assert_eq!(controlled_folder_access_from("0"), Some(false));
+        assert_eq!(controlled_folder_access_from("2"), Some(false)); // audit: nothing blocked
+        assert_eq!(controlled_folder_access_from("3"), Some(false)); // disk sectors only
+        assert_eq!(controlled_folder_access_from(""), None);
+        assert_eq!(controlled_folder_access_from("garbage"), None);
+    }
 
     const FIXTURE: &str = include_str!("receos_release_fixture.json");
 
