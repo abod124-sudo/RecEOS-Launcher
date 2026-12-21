@@ -128,9 +128,7 @@
     // NETWORKS.radium.maintenance); put this row back with it.
     // { id: 'radium', label: 'Radium', logo: 'logo.png' },
     { id: 'vanilla', label: 'Vanilla', logo: 'assets/vanilla-logo.png' },
-    // Stella is left out while it needs its own anti-cheat (app.js
-    // NETWORKS.stella.maintenance); put this row back with it.
-    // { id: 'stella', label: 'Stella', logo: 'assets/stella-logo.png' },
+    { id: 'stella', label: 'Stella', logo: 'assets/stella-logo.png' },
   ];
 
   /// "12:34", or "1:02:03" past the hour.
