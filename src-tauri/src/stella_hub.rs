@@ -408,9 +408,12 @@ fn status_of(h: &Hub, id: i64) -> (&'static str, Option<&Presence>) {
     (status, live)
 }
 
-/// Start the hub task unless it is already running, or Stella isn't in use.
+/// Start the hub task unless it is already running, Stella isn't in use, or
+/// Stella's sign-in is off ([`stella_api::SIGN_IN_OFF`]): the hub needs that
+/// sign-in, and without it only retried and logged an error every few
+/// seconds (seen in the launcher, 2026-12-21).
 pub(crate) fn ensure_running(app: AppHandle) {
-    if !stella_api::in_use() {
+    if !stella_api::in_use() || stella_api::SIGN_IN_OFF.is_some() {
         return;
     }
     let start = with_hub(|h| {
@@ -895,6 +898,10 @@ fn count_online(h: &Hub) -> usize {
 /// with `counting` (just connected), `paused` (the game is running; see the
 /// module docs) or `error`.
 pub fn player_count(app: AppHandle) -> Value {
+    // The count is heard on the hub, which needs Stella's sign-in: none to give.
+    if let Some(off) = stella_api::SIGN_IN_OFF {
+        return json!({ "success": false, "error": off });
+    }
     if stella_api::signed_out() {
         return json!({ "success": false, "signedOut": true, "error": stella_api::SIGNED_OUT_ERROR });
     }
