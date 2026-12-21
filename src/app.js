@@ -248,7 +248,14 @@ const NETWORKS = {
     needsConfiguredDownloadUrl: false,
     // The client is patched at launch; the patch has its own UPDATE button.
     hasPatch: true,
-    patchLabel: "Stella's patch"
+    patchLabel: "Stella's patch",
+    // Off: Stella now requires its own anti-cheat, which the launcher's way of
+    // starting and patching its game doesn't go through (2026-12-21). Greyed
+    // out like Radium's maintenance: it can't be picked, a launcher left on it
+    // starts on Rec EOS, and so nothing of Stella's runs (rooms, people,
+    // friends, sign-in, patch): all of it is only used with Stella picked.
+    // Delete this line to bring Stella back.
+    maintenance: "Stella now requires its anti-cheat, so it can't be played from this launcher."
   }
 };
 

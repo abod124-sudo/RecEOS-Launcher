@@ -55,7 +55,9 @@ try {
   document.body.classList.add('animations-enabled');
   // Network brand, applied before paint for the same reason as the skin.
   var savedNetwork = localStorage.getItem('radium-network');
-  var network = (savedNetwork === 'vanilla' || savedNetwork === 'stella') ? savedNetwork : 'receos';
+  // Stella is off while it needs its own anti-cheat (app.js NETWORKS.stella.maintenance):
+  // a launcher left on it starts on Rec EOS, so it isn't drawn here either.
+  var network = savedNetwork === 'vanilla' ? savedNetwork : 'receos';
   document.body.classList.add('network-' + network);
   // That network's Home banner, when the user picked a picture for it.
   // Checked like the glass backdrop: a stored picture only, nothing that could
