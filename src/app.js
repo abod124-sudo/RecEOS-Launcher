@@ -4753,16 +4753,22 @@ function flagReceosLoader(stillRunning) {
 /// fixes a broken cache; it can't fix something on the PC that blocks the
 /// loader, which players then only "fixed" by uninstalling (2026-12-21).
 async function diagnoseReceosLoader() {
-  if (platformCapabilities.linux) return null;
+  // Linux (Proton): no antivirus or Controlled folder access to look at (the
+  // backend says "unknown" for them), and the launcher sets Wine's
+  // version=n,b itself; a loader file gone or steam_appid.txt missing still
+  // count.
+  const linux = platformCapabilities.linux;
   const [d, avs] = await Promise.all([
     window.radium?.receosLoaderDiagnosis().catch(() => null),
-    window.radium?.detectAntivirus().catch(() => []),
+    linux ? [] : window.radium?.detectAntivirus().catch(() => []),
   ]);
   if (!d) return null;
   const folder = d.clientDir;
   const others = (avs || []).filter(av => !av.isDefender).map(av => av.name);
   const findings = [];
-  if (d.loaderProblem) {
+  if (d.loaderProblem && linux) {
+    findings.push(`${d.loaderProblem} after the game started. Press PLAY: the launcher puts the file back first.`);
+  } else if (d.loaderProblem) {
     findings.push(`${d.loaderProblem} after the game started: ${others.length ? others.join(', ') : 'an antivirus'} most likely removed it. `
       + `Add the folder ${folder} as an exception in ${others.length ? others.join(' and ') : 'your antivirus'}, then press PLAY (the launcher puts the file back).`);
   }
@@ -4780,9 +4786,9 @@ async function diagnoseReceosLoader() {
   }
   for (const f of findings) addLog(`Loader check: ${f}`, 'warn', 'game');
   if (!findings.length) {
-    addLog(`Loader check: loader files in place, Doorstop on, steam_appid.txt there, no third-party antivirus seen, `
-      + `Controlled folder access ${d.controlledFolderAccess === false ? 'off' : 'unknown'}; `
-      + `BepInEx ${d.everStarted ? 'has started in this folder before' : 'has never started in this folder'}.`, 'info', 'game');
+    addLog(`Loader check: loader files in place, Doorstop on, steam_appid.txt there`
+      + (linux ? '' : `, no third-party antivirus seen, Controlled folder access ${d.controlledFolderAccess === false ? 'off' : 'unknown'}`)
+      + `; BepInEx ${d.everStarted ? 'has started in this folder before' : 'has never started in this folder'}.`, 'info', 'game');
     // Twice in a row with nothing to point at: a report is what can find it.
     return receosLoaderFailures >= 2 ? 'Nothing the launcher can see explains it: please send a bug report from the launcher so we can look.' : null;
   }
