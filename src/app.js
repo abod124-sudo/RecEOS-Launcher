@@ -5690,6 +5690,16 @@ async function updatePlayerCount(silent = false) {
   if (!qsPlayers) return;
   clearTimeout(playerCountRetry);
   const seq = ++playerCountSeq;
+  // Stella's count is heard over its sign-in (stella_hub); with sign-in off
+  // there is none to ask for, and asking only logged an error each time.
+  if (networkInfo().signInOff) {
+    qsPlayers.textContent = 'Unavailable';
+    if (qscPlayers) {
+      qscPlayers.classList.add('offline');
+      qscPlayers.classList.remove('online');
+    }
+    return;
+  }
   if (!silent) {
     qsPlayers.textContent = 'Loading…';
     addLog('Fetching online player count...', 'info', 'server');
