@@ -43,6 +43,10 @@ fn hint(text: &str) -> Option<&'static str> {
     let t = text.to_ascii_lowercase();
     if t.contains("certificate") || t.contains("unknownissuer") || t.contains("invalid peer") {
         Some("Something on this PC is intercepting HTTPS (antivirus web scanning or a proxy); allow the launcher in it or turn that scanning off")
+    } else if t.contains("invalidcontenttype") || t.contains("corrupt message") || t.contains("invalidmessage") {
+        // rustls got bytes that aren't TLS at all: something on the way answered in plain text instead of the
+        // server (a proxy, a VPN or "booster" app, a school/work filter, an ISP block page). 2026-12-16 report.
+        Some("Something on your network answered instead of Rec EOS (a proxy, VPN or booster app, a school or work network filter, or your internet provider). Turn off any proxy or VPN, or try another network such as a phone hotspot")
     } else if t.contains("dns") || t.contains("no such host") || t.contains("failed to lookup") || t.contains("name or service not known") {
         Some("This PC couldn't look up the server's address; check your DNS, VPN or ad-blocker")
     } else if t.contains("refused") || t.contains("forbidden by its access permissions") || t.contains("os error 10013") {
@@ -65,6 +69,8 @@ mod tests {
         assert!(hint("invalid peer certificate: UnknownIssuer").unwrap().contains("antivirus"));
         assert!(hint("dns error: failed to lookup address information").unwrap().contains("DNS"));
         assert!(hint("tcp connect error: No connection could be made because the target machine actively refused it. (os error 10061)").unwrap().contains("firewall"));
+        // The 2026-12-16 report, word for word: a TLS handshake answered with something that isn't TLS.
+        assert!(hint("error sending request for url (https://cdn.rec-eos.com/downloads/pc/RecEOS-Base-20220211): client error (Connect): received corrupt message of type InvalidContentType").unwrap().contains("proxy"));
         assert!(hint("something else").is_none());
     }
 
