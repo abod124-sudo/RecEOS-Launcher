@@ -398,6 +398,16 @@ pub fn stella_set_in_use(in_use: bool) {
 }
 
 /// Called once at startup with the app and its local data dir.
+/// Signing in to Stella is off when this is set, with the reason the player is
+/// given. Stella's sign-in now requires its own anti-cheat (2026-12-21), which
+/// the launcher doesn't run, so it no longer signs in for the player: rooms,
+/// people, profiles, friends, notifications, tokens and joining from the
+/// launcher all need that sign-in and are off with it. Playing Stella and
+/// installing or updating its game and patch don't need it and stay.
+/// `None` turns sign-in back on.
+pub(crate) const SIGN_IN_OFF: Option<&str> =
+    Some("Stella's sign-in now requires its anti-cheat, so the launcher can't sign in to Stella for you. You can still play Stella from here.");
+
 pub fn init(app: tauri::AppHandle, local_data_dir: std::path::PathBuf) {
     let _ = APP.set(app);
     let marker = local_data_dir.join(SIGNED_OUT_FILE);
@@ -440,6 +450,9 @@ async fn me() -> Result<Value, String> {
 /// not already, unless the user logged out — then it only reports that.
 #[tauri::command]
 pub async fn stella_auth_status() -> Value {
+    if let Some(off) = SIGN_IN_OFF {
+        return json!({ "authenticated": false, "signInOff": true, "error": off });
+    }
     if signed_out() {
         return json!({ "authenticated": false, "signedOut": true });
     }
@@ -458,6 +471,9 @@ pub async fn stella_auth_status() -> Value {
 /// made one in the game since).
 #[tauri::command]
 pub async fn stella_login() -> Result<Value, String> {
+    if let Some(off) = SIGN_IN_OFF {
+        return Err(off.into());
+    }
     if !in_use() {
         return Err(NOT_IN_USE.into());
     }
@@ -1129,6 +1145,11 @@ fn base64url_decode(s: &str) -> Option<Vec<u8>> {
 /// `want` is an account to sign in to (the account chooser); `None` signs in
 /// to the one picked before, or the one played last.
 async fn login(want: Option<i64>) -> Result<Session, String> {
+    // Everything that needs a Stella account comes through here; with sign-in
+    // off nothing signs in, and no Steam ticket is asked for Stella.
+    if let Some(off) = SIGN_IN_OFF {
+        return Err(off.into());
+    }
     let device = tokio::task::spawn_blocking(device_id).await.map_err(|e| e.to_string())??;
     match login_as(&device.id, want).await {
         Ok(session) => {
@@ -3048,6 +3069,21 @@ fn urlenc(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Sign-in off: no login is tried (nothing reaches Steam or Stella), and
+    /// the page is told it is off rather than given an error to retry.
+    #[test]
+    fn sign_in_off_refuses_before_anything_is_asked() {
+        if super::SIGN_IN_OFF.is_none() {
+            return;
+        }
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert_eq!(rt.block_on(super::login(None)).err().as_deref(), super::SIGN_IN_OFF);
+        assert_eq!(rt.block_on(super::stella_login()).err().as_deref(), super::SIGN_IN_OFF);
+        let status = rt.block_on(super::stella_auth_status());
+        assert_eq!(status["signInOff"], true);
+        assert_eq!(status["authenticated"], false);
+    }
+
 
     /// Cloudflare's error page, as the start of it was logged on 2026-10-05,
     /// is logged by its title rather than its markup.
