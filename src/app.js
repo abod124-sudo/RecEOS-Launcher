@@ -233,7 +233,14 @@ const NETWORKS = {
     // Stella's game API (rooms, people, profiles) is reached by signing in with
     // the player's Steam account — see stella_api.rs. Rooms and People are live;
     // there is no network-wide photo feed, and presence exists only for friends.
-    hasSocial: true,
+    // Off while signInOff is set: every one of them needs the sign-in.
+    hasSocial: false,
+    // Stella's sign-in now requires its anti-cheat (2026-12-21), so the launcher
+    // no longer signs in (stella_api::SIGN_IN_OFF refuses it too): Rooms, People,
+    // the account button, friends and notifications are hidden. PLAY and the
+    // game/patch install and updates don't need it and stay. Delete this and
+    // set hasSocial back to true (with SIGN_IN_OFF = None) to bring them back.
+    signInOff: "Stella's sign-in now requires its anti-cheat, so the launcher can't sign in to Stella for you. You can still play Stella from here.",
     hasFilters: true,
     // Sorted in the backend over the whole room list (stella_api::sort_rooms).
     hasSort: true,
@@ -7119,6 +7126,9 @@ $('btnCheckUpdates')?.addEventListener('click', async () => {
 /// Apply everything that is purely presentational about a network. Split out
 /// from setNetwork() so startup can brand the UI without triggering a reload
 /// of data that init() is about to fetch anyway.
+/// Networks whose sign-in-off notice was shown this session.
+const signInOffNoticed = new Set();
+
 function applyNetworkUI(name) {
   activeNetwork = NETWORKS[name] ? name : 'receos';
   const info = networkInfo();
@@ -7127,6 +7137,14 @@ function applyNetworkUI(name) {
     document.body.classList.toggle(`network-${name}`, activeNetwork === name);
   }
   document.body.classList.toggle('network-no-social', info.hasSocial === false);
+  document.body.classList.toggle('network-sign-in-off', !!info.signInOff);
+  // Once a session, on the network whose sign-in is off: why its Rooms,
+  // People and account are gone.
+  if (info.signInOff && !signInOffNoticed.has(activeNetwork)) {
+    signInOffNoticed.add(activeNetwork);
+    addLog(info.signInOff, 'info', 'launcher');
+    setTimeout(() => toast(info.signInOff, 'info', 8000), 900);
+  }
   // The UPDATE button belongs to the network it was checked for (Stella or
   // Rec EOS); another network never inherits it.
   if (stellaPatchNetwork !== activeNetwork && !stellaPatchUpdating) {
@@ -7920,6 +7938,7 @@ function applyStellaAuth(player) {
 /// (Steam not running, say) just leaves LOG IN; pressing it says why.
 async function refreshStellaAuth() {
   if (activeNetwork !== 'stella' || stellaPlayer || stellaAuthPending) return;
+  if (NETWORKS.stella.signInOff) return; // nothing to sign in to (see NETWORKS.stella)
   stellaAuthPending = true;
   renderStellaAccount();
   let state = null;
