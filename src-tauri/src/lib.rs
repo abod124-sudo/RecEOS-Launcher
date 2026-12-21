@@ -169,6 +169,7 @@ pub fn run() {
             verify::receos_check_loader,
             verify::receos_set_aside_strays,
             game::receos_bepinex_started,
+            receos::receos_loader_diagnosis,
             // Game
             game::launch_game,
             game::autoplay_vanilla,
