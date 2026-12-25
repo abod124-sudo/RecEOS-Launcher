@@ -355,15 +355,32 @@ pub(crate) fn extract_etag(headers: &reqwest::header::HeaderMap) -> Option<Strin
 /// HEAD the given URL and return its `ETag`, without downloading the body.
 /// Returns `None` on any failure (missing header, network error, method not
 /// allowed, etc.) — this is a best-effort secondary signal, not a hard error.
-async fn fetch_remote_etag(url: &str) -> Option<String> {
+async fn fetch_remote_etag(url: &str, user_agent: &str) -> Option<String> {
     let response = crate::server::http()
         .head(url)
         .timeout(std::time::Duration::from_secs(10))
-        .header("User-Agent", BROWSER_UA)
+        .header("User-Agent", user_agent)
         .send()
         .await
         .ok()?;
+    // An error page's own ETag says nothing about the file.
+    if !response.status().is_success() {
+        return None;
+    }
     extract_etag(response.headers())
+}
+
+/// Whether the Stella client installed from the zip with ETag `installed` is
+/// an older build than the one now on the server.
+///
+/// An install with no ETag came from Stella's old download address, which sent
+/// none; that address went away when the 2026-12-10 build came out, so it is
+/// always older. Every install from the current address records one.
+fn stella_client_outdated(installed: &str, latest: &str) -> bool {
+    fn tag(etag: &str) -> &str {
+        etag.trim().trim_start_matches("W/")
+    }
+    tag(installed) != tag(latest)
 }
 
 /// Fetch the raw HTML of the downloads page.
@@ -607,11 +624,25 @@ pub async fn check_client_update(app: tauri::AppHandle, network: Option<String>)
         return json!({ "success": true, "hasUpdate": false });
     }
 
+    // Stella publishes no version number, but its zip has an ETag, recorded
+    // when it was installed: a different one is a different build. (Stella's
+    // patch, which changes far more often, has its own check:
+    // `stella_patch_status`.)
+    if network == Network::Stella {
+        let agent = download_user_agent(network);
+        let Some(latest) = fetch_remote_etag(crate::stella::CLIENT_URL, agent).await else {
+            return json!({ "success": false, "error": "Stella's download server didn't answer." });
+        };
+        return json!({
+            "success": true,
+            "hasUpdate": stella_client_outdated(cfg.client_etag_for(network), &latest),
+            "versionKnown": false,
+        });
+    }
+
     // Update checking is driven by scraping the recroom.baby download page,
-    // which describes Radium's client only. Vanilla installs come from a
-    // user-supplied URL with no version feed to compare against, and Stella's
-    // client URL answers with neither a version nor an ETag. (Stella's patch,
-    // which changes far more often, has its own check: `stella_patch_status`.)
+    // which describes Radium's client only. Rec EOS's client is one pinned
+    // build; its mod has its own check.
     if network != Network::Radium {
         return json!({ "success": true, "hasUpdate": false, "versionKnown": false });
     }
@@ -642,7 +673,7 @@ pub async fn check_client_update(app: tauri::AppHandle, network: Option<String>)
     // the extra network round-trip when the version comparison alone already
     // proves an update exists.
     let etag_changed = if version_known && !version_is_newer {
-        let remote_etag = fetch_remote_etag(&download_url).await;
+        let remote_etag = fetch_remote_etag(&download_url, BROWSER_UA).await;
         !cfg.client_etag.is_empty()
             && remote_etag
                 .as_deref()
@@ -3682,6 +3713,28 @@ mod update_check_tests {
         assert_eq!(notes[0]["notes"][0], "Backported '3D Charades'");
         assert_eq!(notes[1]["version"], "0.9.1");
         assert_eq!(notes[2]["version"], "0.9.0");
+    }
+
+    #[test]
+    fn a_stella_client_from_another_zip_is_outdated() {
+        let now = "\"cf825c12c9596f64824eb43b89078b8b-113\"";
+        assert!(!stella_client_outdated(now, now), "just installed: no update offered");
+        assert!(!stella_client_outdated(now, &format!("W/{now}")), "a weak form is the same file");
+        assert!(stella_client_outdated("\"0123-9\"", now), "a newer zip");
+        assert!(stella_client_outdated("", now), "installed from the old address, which sent no ETag");
+    }
+
+    /// The live server gives the build's ETag to the launcher's own request.
+    /// `cargo test -- --ignored the_live_stella_client_has_an_etag`.
+    #[tokio::test]
+    #[ignore = "network"]
+    async fn the_live_stella_client_has_an_etag() {
+        let agent = download_user_agent(Network::Stella);
+        let etag = fetch_remote_etag(crate::stella::CLIENT_URL, agent).await.expect("an ETag");
+        assert!(!stella_client_outdated(&etag, &etag));
+        assert!(stella_client_outdated("", &etag));
+        // Refused without the game's User-Agent: no answer, not "outdated".
+        assert_eq!(fetch_remote_etag(crate::stella::CLIENT_URL, "x").await, None);
     }
 
     #[test]
