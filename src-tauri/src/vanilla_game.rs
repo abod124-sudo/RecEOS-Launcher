@@ -268,21 +268,7 @@ fn emit(app: &AppHandle, v: Value) {
     let _ = app.emit("download-progress", v);
 }
 
-/// Free space on the drive holding `dir`, if Windows can say.
-#[cfg(target_os = "windows")]
-fn free_space(dir: &Path) -> Option<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let mut avail: u64 = 0;
-    // SAFETY: `wide` is NUL-terminated; the out pointer is a valid u64.
-    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, std::ptr::null_mut(), std::ptr::null_mut()) };
-    (ok != 0).then_some(avail)
-}
-#[cfg(not(target_os = "windows"))]
-fn free_space(_dir: &Path) -> Option<u64> {
-    None
-}
+use crate::download::free_space;
 
 // ── Files Rec EOS already checked ─────────────────────────────────────────
 //
@@ -651,7 +637,20 @@ pub(crate) async fn download(app: AppHandle) -> Result<Value, String> {
         return Err("Close the game first.".into());
     }
     let root = game_dir().ok_or("Couldn't find Vanilla's game folder.")?;
-    std::fs::create_dir_all(&root).map_err(|e| format!("Couldn't create {}: {}", root.display(), e))?;
+    std::fs::create_dir_all(&root).map_err(|e| {
+        // The folder is the one Vanilla's own launcher is set to install
+        // into; under Program Files only a program run as administrator may
+        // write there, and Rec EOS doesn't ask to be one.
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            format!(
+                "Windows won't let Rec EOS write to {}, the folder Vanilla's launcher installs into. \
+                 Choose a folder outside Program Files in Vanilla's launcher settings, or download the game from Vanilla's launcher.",
+                root.parent().unwrap_or(&root).display()
+            )
+        } else {
+            format!("Couldn't create {}: {}", root.display(), e)
+        }
+    })?;
 
     emit(&app, json!({ "phase": "download", "pct": -1, "downloaded": 0, "total": 0, "speed": 0, "eta": -1,
         "status": "Getting Vanilla's file list..." }));

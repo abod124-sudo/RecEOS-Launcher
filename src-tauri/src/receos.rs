@@ -47,6 +47,11 @@ pub const CLIENT_URL: &str = "https://cdn.rec-eos.com/downloads/pc/RecEOS-Base-2
 /// hex. A download that hashes to anything else is deleted, not installed.
 pub const CLIENT_SHA256: &str = "80c8fe07fe7148638cd71edaba47479b38cc83d62de45086d43b04424d7d64b5";
 
+/// What that zip's 4,999 files come to once extracted (the sum of their sizes
+/// in its central directory), so a first install can be refused up front on a
+/// drive without the room. Goes with [`CLIENT_SHA256`]: change both together.
+pub const CLIENT_EXTRACTED_BYTES: u64 = 6_683_089_419;
+
 /// The Rec Room build the base client is, shown as its version.
 pub const CLIENT_VERSION: &str = "20220211";
 

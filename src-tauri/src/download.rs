@@ -944,6 +944,11 @@ async fn download_client_impl(
     }
 
     let status = response.status();
+    if network == Network::Stella && status == reqwest::StatusCode::NOT_FOUND {
+        // Stella's fixed "latest build" address answering 404 is Stella's
+        // server having no build there, not anything on the player's side.
+        return Err("Stella's server has no Windows build to download right now (HTTP 404). Check Stella's Discord for news, then try again later.".into());
+    }
     if !status.is_success() {
         return Err(format!("HTTP error: {}", status));
     }
@@ -988,6 +993,31 @@ async fn download_client_impl(
         ));
     }
 
+    // Refused before a byte is written, too, when the drives haven't the room:
+    // starting anyway only fails at once (a pieced download claims the whole
+    // file up front) or partway through, with gigabytes fetched for nothing.
+    // What the game takes once out of the zip is known only for a pinned
+    // build, and only matters for a first install; an install replacing one
+    // frees about as much as it writes, and is checked again before extracting.
+    //
+    // A partial this run continues is kept whatever the answer, so freeing
+    // space and pressing the button again picks up where it stopped. One it
+    // starts over from is truncated below anyway, so it goes first and its
+    // bytes count as free.
+    {
+        if !is_resume {
+            let _ = fs::remove_file(&part_path);
+        }
+        let download_left = total.saturating_sub(resume_from);
+        let install = match network {
+            Network::RecEos if repair.is_none() && game::find_game_exe_for(network, &client_dir).is_none() => {
+                crate::receos::CLIENT_EXTRACTED_BYTES
+            }
+            _ => 0,
+        };
+        check_space(&space_needed(&user_data, download_left, Path::new(&client_dir), install))?;
+    }
+
     // A big file from a server that answers byte ranges, with an ETag to hold
     // every piece to the same build, is fetched over several connections at
     // once: one stream from R2 runs at a few MB/s for a player far from it.
@@ -1010,7 +1040,7 @@ async fn download_client_impl(
         // and the disk space is claimed before gigabytes are fetched into it.
         fs::File::create(&part_path)
             .and_then(|f| f.set_len(total))
-            .map_err(|e| format!("Failed to create partial file: {}", e))?;
+            .map_err(|e| write_error("the download", &user_data, &e))?;
         write_part_meta(&meta_path, &meta);
         run_pieces(&app, http.clone(), &download_url, network, &part_path, &meta_path, meta, restarted).await?;
     } else {
@@ -1066,7 +1096,7 @@ async fn download_client_impl(
             .map_err(|e| format!("Failed to open partial file: {}", e))?
     } else {
         fs::File::create(&part_path)
-            .map_err(|e| format!("Failed to create partial file: {}", e))?
+            .map_err(|e| write_error("the download", &user_data, &e))?
     };
     // Chunks arrive a few kilobytes at a time, and each unbuffered write_all
     // was its own system call on the async worker — thousands of them per
@@ -1161,7 +1191,7 @@ async fn download_client_impl(
 
         if let Err(e) = file.write_all(&chunk) {
             drop(file);
-            return Err(format!("Failed to write chunk: {}", e));
+            return Err(write_error("the download", &user_data, &e));
         }
 
         downloaded += chunk.len() as u64;
@@ -1207,7 +1237,7 @@ async fn download_client_impl(
 
     // Checked here, unlike the early exits: the file is about to be promoted
     // and extracted, so the last megabyte has to be known to be on disk.
-    file.flush().map_err(|e| format!("Failed to write chunk: {}", e))?;
+    file.flush().map_err(|e| write_error("the download", &user_data, &e))?;
     drop(file);
 
     if DOWNLOAD_CANCELLED.load(Ordering::SeqCst) {
@@ -1597,6 +1627,23 @@ fn extract_client_zip(
     // doesn't recognise as an install is not one it reports as installed
     // either. Deleting it anyway is the behaviour the guard exists to prevent.
     let was_client = dir_is_client_root(Path::new(client_dir));
+
+    // Room for it, counting what clearing the old install gives back (see
+    // [`reclaimable_bytes`]). Checked on the install
+    // folder's drive, or the nearest folder of it that exists yet; the zip on
+    // disk is already out of the free figure, so it needs no adding.
+    let mut probe = Path::new(client_dir);
+    while !probe.exists() {
+        match probe.parent() {
+            Some(p) => probe = p,
+            None => break,
+        }
+    }
+    if let Some(free) = free_space(probe) {
+        let reclaimed = reclaimable_bytes(Path::new(client_dir));
+        check_space_with(probe, declared, free.saturating_add(reclaimed))?;
+    }
+
     if Path::new(client_dir).exists() {
         let _ = safe_clear_client_dir(client_dir);
     }
@@ -1684,7 +1731,7 @@ fn write_entries<R: Read + std::io::Seek>(
             // actually land on disk.
             let remaining = MAX_EXTRACTED_BYTES - written;
             let copied = std::io::copy(&mut (&mut entry).take(remaining + 1), &mut out_file)
-                .map_err(|e| format!("Failed to write extracted data: {}", e))?;
+                .map_err(|e| write_error("the game's files", Path::new(client_dir), &e))?;
             if copied > remaining {
                 drop(out_file);
                 return Err(format!(
@@ -1729,6 +1776,149 @@ pub(crate) fn human_bytes(n: u64) -> String {
         format!("{:.1} GB", n as f64 / GB as f64)
     } else {
         format!("{} MB", n / MB)
+    }
+}
+
+// ─── Disk space ─────────────────────────────────────────────────────────────
+
+/// Spare room kept on a drive past what a download or install needs: Windows
+/// and everything else on the drive go on writing while it runs.
+const SPACE_MARGIN: u64 = 512 * 1024 * 1024;
+
+/// Free space on the drive holding `dir`, if the system can say. `dir` has to
+/// exist.
+#[cfg(target_os = "windows")]
+pub(crate) fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut avail: u64 = 0;
+    // SAFETY: `wide` is NUL-terminated; the out pointer is a valid u64.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (ok != 0).then_some(avail)
+}
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn free_space(_dir: &Path) -> Option<u64> {
+    None
+}
+
+/// How many bytes short a drive with `free` is of `need` plus the margin, or
+/// `None` when it has room.
+fn space_short(need: u64, free: u64) -> Option<u64> {
+    let want = need.saturating_add(SPACE_MARGIN);
+    (free < want).then(|| want - free)
+}
+
+/// The drive a path is on, as a person names it ("C:"), or the path itself
+/// where there is no drive letter.
+fn drive_name(path: &Path) -> String {
+    match path.components().next() {
+        Some(std::path::Component::Prefix(p)) => p.as_os_str().to_string_lossy().to_string(),
+        _ => path.display().to_string(),
+    }
+}
+
+/// Whether two paths are on the same drive, as far as their names say. A
+/// folder mounted into another drive counts as that drive: the check it feeds
+/// then asks for both amounts on one drive, which only errs on the safe side.
+fn same_drive(a: &Path, b: &Path) -> bool {
+    drive_name(a).eq_ignore_ascii_case(&drive_name(b))
+}
+
+/// The space a client download and install still needs, per drive: the zip
+/// goes to the launcher's data folder (`download_dir`), the game to
+/// `install_dir`. Both on one drive, they are needed there together, since
+/// the zip is only removed once the game is out of it.
+fn space_needed(download_dir: &Path, download_left: u64, install_dir: &Path, install: u64) -> Vec<(std::path::PathBuf, u64)> {
+    if same_drive(download_dir, install_dir) {
+        vec![(download_dir.to_path_buf(), download_left.saturating_add(install))]
+    } else {
+        vec![(download_dir.to_path_buf(), download_left), (install_dir.to_path_buf(), install)]
+    }
+}
+
+/// Refuse, with what to free and where, when a drive in `needs` hasn't the
+/// room. A drive whose free space can't be read is let through: the write
+/// itself still fails cleanly (see [`write_error`]).
+fn check_space(needs: &[(std::path::PathBuf, u64)]) -> Result<(), String> {
+    for (dir, need) in needs {
+        if *need == 0 {
+            continue;
+        }
+        let Some(free) = free_space(dir) else { continue };
+        check_space_with(dir, *need, free)?;
+    }
+    Ok(())
+}
+
+/// [`check_space`] for one drive whose free space is already known.
+fn check_space_with(dir: &Path, need: u64, free: u64) -> Result<(), String> {
+    match space_short(need, free) {
+        None => Ok(()),
+        Some(short) => Err(format!(
+            "Not enough disk space on {}: this needs about {} free and the drive has {}. Free up {} there, then try again.",
+            drive_name(dir),
+            human_bytes(need.saturating_add(SPACE_MARGIN)),
+            human_bytes(free),
+            human_bytes(short)
+        )),
+    }
+}
+
+/// Bytes in the files under `dir`, not following links. What can't be read
+/// counts as nothing, which only makes a space check stricter.
+fn dir_size(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_size(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map(|m| m.len()).unwrap_or(0),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Bytes at `path` itself, a file or a folder. A link counts as nothing: it is
+/// removed as a link (see [`remove_entry`]), which frees nothing.
+fn entry_size(path: &Path) -> u64 {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => 0,
+        Ok(m) if m.is_dir() => dir_size(path),
+        Ok(m) => m.len(),
+        Err(_) => 0,
+    }
+}
+
+/// What [`safe_clear_client_dir`] would free in `dir`: the files it removes
+/// and nothing else. The player's own files beside the game stay, so counting
+/// them would clear the old install for a new one that doesn't fit.
+fn reclaimable_bytes(dir: &Path) -> u64 {
+    if let Some(entries) = read_install_manifest(dir) {
+        return entries.iter().map(|name| entry_size(&dir.join(name))).sum();
+    }
+    let top: u64 = if dir_is_client_root(dir) {
+        CLIENT_FILES.iter().map(|name| entry_size(&dir.join(name))).sum()
+    } else {
+        0
+    };
+    top + nested_client(dir).map(|sub| dir_size(&sub)).unwrap_or(0)
+}
+
+/// Whether an I/O error is the disk being full.
+pub(crate) fn is_disk_full(e: &std::io::Error) -> bool {
+    // Windows: ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL. Elsewhere: ENOSPC.
+    let codes: &[i32] = if cfg!(windows) { &[39, 112] } else { &[28] };
+    e.raw_os_error().is_some_and(|c| codes.contains(&c))
+}
+
+/// The message for a failed write of `what` into `dir`: a full disk says so
+/// in words, with the drive; anything else keeps the system's own text.
+pub(crate) fn write_error(what: &str, dir: &Path, e: &std::io::Error) -> String {
+    if is_disk_full(e) {
+        format!("The disk is full: {} ran out of space. Free up some space on {}, then try again.", what, drive_name(dir))
+    } else {
+        format!("Failed to write {}: {}", what, e)
     }
 }
 
@@ -2695,6 +2885,39 @@ fn dir_is_client_root(dir: &Path) -> bool {
     SENTINEL_FILES.iter().any(|name| dir.join(name).exists())
 }
 
+/// The subfolder directly inside `dir` holding the client this launcher would
+/// launch, if that is where it is. See [`safe_clear_client_dir`].
+fn nested_client(dir: &Path) -> Option<std::path::PathBuf> {
+    crate::game::find_game_exe(&dir.to_string_lossy())
+        .map(std::path::PathBuf::from)
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .filter(|sub| sub.parent() == Some(dir))
+        .filter(|sub| dir_is_client_root(sub))
+}
+
+/// What a client install with no record of its own puts at the top of its
+/// folder. Only these are cleared there, and only where the client is.
+const CLIENT_FILES: &[&str] = &[
+    "Recroom_Release.exe",
+    "Recroom_Release_Data",
+    "GameAssembly.dll",
+    "steam_appid.txt",
+    "RecRoom.exe",
+    "UnityPlayer.dll",
+    "UnityCrashHandler64.exe",
+    "Radeon.Core.BasePatch.dll",
+    "RecRoom_ScreenMode.bat",
+    "RecRoom_VR.bat",
+    "RecRoom_VRMode.bat",
+    "RecRoom_Data",
+    "MonoBleedingEdge",
+    "BepInEx",
+    "dotnet",
+    "winhttp.dll",
+    "doorstop_config.ini",
+    "changelog.txt",
+];
+
 /// Targeted cleanup function that deletes only Rec Room game client files and
 /// directories, ensuring unrelated user files (like parent project folders)
 /// are left completely untouched.
@@ -2731,11 +2954,7 @@ fn safe_clear_client_dir(client_dir: &str) -> std::io::Result<bool> {
     // somebody else's install: another launcher's copy of the game, or a
     // second revival client. Worked out before anything is deleted, since
     // removing the files at the top would point the search at one of those.
-    let nested_client = crate::game::find_game_exe(client_dir)
-        .map(std::path::PathBuf::from)
-        .and_then(|exe| exe.parent().map(Path::to_path_buf))
-        .filter(|sub| sub.parent() == Some(path))
-        .filter(|sub| dir_is_client_root(sub));
+    let nested_client = nested_client(path);
 
     // Safety guard: only a folder that is itself a client, or holds one
     // directly, is cleared. This used to be a sentinel scan that passed
@@ -2748,30 +2967,9 @@ fn safe_clear_client_dir(client_dir: &str) -> std::io::Result<bool> {
         return Ok(false);
     }
 
-    let game_files = [
-        "Recroom_Release.exe",
-        "Recroom_Release_Data",
-        "GameAssembly.dll",
-        "steam_appid.txt",
-        "RecRoom.exe",
-        "UnityPlayer.dll",
-        "UnityCrashHandler64.exe",
-        "Radeon.Core.BasePatch.dll",
-        "RecRoom_ScreenMode.bat",
-        "RecRoom_VR.bat",
-        "RecRoom_VRMode.bat",
-        "RecRoom_Data",
-        "MonoBleedingEdge",
-        "BepInEx",
-        "dotnet",
-        "winhttp.dll",
-        "doorstop_config.ini",
-        "changelog.txt",
-    ];
-
     // Names as generic as `dotnet` or `changelog.txt` are only the client's
     // when the client is right here beside them.
-    for file_name in game_files.iter().filter(|_| top_is_client) {
+    for file_name in CLIENT_FILES.iter().filter(|_| top_is_client) {
         let file_path = path.join(file_name);
         if file_path.exists() {
             if file_path.is_dir() {
@@ -3119,6 +3317,110 @@ mod extraction_budget_tests {
         // guards against.
         const { assert!(MAX_EXTRACTED_BYTES >= 16 * 1024 * 1024 * 1024) };
         const { assert!(MAX_ENTRIES >= 100_000) };
+    }
+
+    #[test]
+    fn a_drive_needs_the_bytes_plus_the_margin() {
+        assert_eq!(space_short(1000, 1000 + SPACE_MARGIN), None);
+        assert_eq!(space_short(1000, 999 + SPACE_MARGIN), Some(1));
+        assert_eq!(space_short(0, 0), Some(SPACE_MARGIN));
+        assert_eq!(space_short(u64::MAX, u64::MAX), None, "saturates rather than wrapping");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_zip_and_the_game_are_counted_together_on_one_drive() {
+        let data = Path::new(r"C:\Users\p\AppData\Roaming\com.receos.launcher");
+        let same = Path::new(r"c:\Users\p\AppData\Roaming\com.receos.launcher\client-receos");
+        let other = Path::new(r"D:\Games\RecEOS");
+        assert_eq!(space_needed(data, 3, same, 6), vec![(data.to_path_buf(), 9)]);
+        assert_eq!(
+            space_needed(data, 3, other, 6),
+            vec![(data.to_path_buf(), 3), (other.to_path_buf(), 6)]
+        );
+        assert_eq!(drive_name(other), "D:");
+    }
+
+    #[test]
+    fn a_full_disk_is_told_apart_from_other_write_errors() {
+        let full = std::io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { 28 });
+        assert!(is_disk_full(&full));
+        assert!(write_error("the download", Path::new("x"), &full).starts_with("The disk is full"));
+        assert!(!is_disk_full(&std::io::Error::from_raw_os_error(5)));
+        assert!(write_error("the download", Path::new("x"), &std::io::Error::other("boom")).starts_with("Failed to write"));
+    }
+
+    #[test]
+    fn a_folder_size_counts_its_files_all_the_way_down() {
+        let dir = std::env::temp_dir().join(format!("receos-dirsize-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("a/b")).unwrap();
+        fs::write(dir.join("one"), [0u8; 10]).unwrap();
+        fs::write(dir.join("a/b/two"), [0u8; 32]).unwrap();
+        assert_eq!(dir_size(&dir), 42);
+        assert_eq!(dir_size(&dir.join("missing")), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What the space check counts as coming back is what clearing really
+    /// removes, for each kind of install, and never the player's own files.
+    #[test]
+    fn only_what_clearing_removes_counts_as_coming_back() {
+        let root = std::env::temp_dir().join(format!("receos-reclaim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let put = |path: std::path::PathBuf, size: usize| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, vec![0u8; size]).unwrap();
+        };
+
+        // Recorded: its entries, not what else is in the folder.
+        let recorded = root.join("recorded");
+        put(recorded.join("RecRoom.exe"), 10);
+        put(recorded.join("RecRoom_Data/level0"), 300);
+        put(recorded.join("My videos/clip.mp4"), 5000);
+        write_install_manifest(&recorded, &["RecRoom.exe".into(), "RecRoom_Data".into()]).unwrap();
+        // No record, the client at the top.
+        let top = root.join("top");
+        put(top.join("Recroom_Release.exe"), 10);
+        put(top.join("Recroom_Release_Data/level0"), 300);
+        put(top.join("My videos/clip.mp4"), 5000);
+        // No record, the client one folder down.
+        let nested = root.join("nested");
+        put(nested.join("Build/Recroom_Release.exe"), 10);
+        put(nested.join("Build/Recroom_Release_Data/level0"), 300);
+        put(nested.join("My videos/clip.mp4"), 5000);
+        // Not an install at all.
+        let other = root.join("other");
+        put(other.join("My videos/clip.mp4"), 5000);
+
+        for (dir, bytes) in [(&recorded, 310), (&top, 310), (&nested, 310), (&other, 0)] {
+            assert_eq!(reclaimable_bytes(dir), bytes, "{}", dir.display());
+            let _ = safe_clear_client_dir(&dir.to_string_lossy());
+            assert_eq!(dir_size(dir), 5000, "what is left in {}", dir.display());
+            assert_eq!(reclaimable_bytes(dir), 0);
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The real drive's free space, asked of Windows: a need past it is
+    /// refused, and claiming a file past it (as a pieced download does) fails
+    /// at once with the error [`write_error`] puts into words.
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_without_the_room_is_refused_for_real() {
+        const SLACK: u64 = 64 * 1024 * 1024 * 1024;
+        let dir = std::env::temp_dir().join(format!("receos-full-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let free = free_space(&dir).expect("Windows says");
+
+        assert!(check_space(&[(dir.clone(), 0)]).is_ok());
+        let refused = check_space(&[(dir.clone(), free + SLACK)]).unwrap_err();
+        assert!(refused.starts_with("Not enough disk space on "), "{refused}");
+
+        let file = dir.join("claim");
+        let e = fs::File::create(&file).and_then(|f| f.set_len(free + SLACK)).unwrap_err();
+        assert!(write_error("the download", &dir, &e).starts_with("The disk is full"), "{e:?}");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
