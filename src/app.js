@@ -255,6 +255,8 @@ const NETWORKS = {
     needsConfiguredDownloadUrl: false,
     // The client is patched at launch; the patch has its own UPDATE button.
     hasPatch: true,
+    // The game itself is checked too: by build only, Stella gives no version.
+    hasBuildCheck: true,
     patchLabel: "Stella's patch"
   }
 };
@@ -3638,7 +3640,7 @@ async function checkInstall() {
       qscC.classList.remove('not-installed', 'update-available');
       if (clientUpdateInfo?.hasUpdate) {
         qscC.classList.add('update-available');
-        const qi2 = $('qsInstalled'); if (qi2) qi2.textContent = `Update to v${clientUpdateInfo.latestVersion}`;
+        const qi2 = $('qsInstalled'); if (qi2) qi2.textContent = clientUpdateLabel(clientUpdateInfo);
       }
     }
     setClientUpdateButton(clientUpdateInfo?.hasUpdate ? 'update' : 'check', clientUpdateInfo);
@@ -3671,10 +3673,14 @@ async function checkInstall() {
         showModal($('clientUpdateModal'));
       }
     } else if (networkInfo().hasPatch) {
-      // Stella's and Rec EOS's clients have no version feed; what updates is
-      // the patch (Stella's DLL, the Rec EOS mod), which has its own
-      // Steam-style UPDATE button. Throttled inside.
+      // What updates most is the patch (Stella's DLL, the Rec EOS mod), which
+      // has its own Steam-style UPDATE button. Throttled inside.
       refreshStellaPatch();
+      // Stella's game too, now and then: once a session, as below.
+      if (networkInfo().hasBuildCheck && !result?.isRunning && !clientUpdateAutoChecked) {
+        clientUpdateAutoChecked = true;
+        checkForClientUpdate();
+      }
     } else if (!result?.isRunning && !clientUpdateAutoChecked) {
       // Live version check against recroom.baby (Steam-style update prompt).
       // Only auto-run this once per session — the manual button handles re-checks.
@@ -4362,6 +4368,11 @@ let clientUpdateInfo = null;
 // re-fetching and resetting the button/card on every call.
 let clientUpdateAutoChecked = false;
 
+/// The Game client card's words for an update. Stella's has no version number.
+function clientUpdateLabel(info) {
+  return info.latestVersion ? `Update to v${info.latestVersion}` : 'Update available';
+}
+
 function formatPatchNotes(notes) {
   if (!Array.isArray(notes) || notes.length === 0) return '(No patch notes available.)';
   return notes
@@ -4414,7 +4425,7 @@ function setClientUpdateButton(state, info) {
   }
 }
 
-$('btnClientUpdateAction')?.addEventListener('click', () => {
+$('btnClientUpdateAction')?.addEventListener('click', async () => {
   const btn = $('btnClientUpdateAction');
   if (btn?.dataset.mode === 'update') {
     switchTab('home');
@@ -4423,6 +4434,12 @@ $('btnClientUpdateAction')?.addEventListener('click', () => {
   }
   if (btn?.dataset.mode === 'checking') return;
   if (networkInfo().hasPatch) {
+    // The game first: a new build of it comes before a patch for it.
+    if (networkInfo().hasBuildCheck) {
+      const net = activeNetwork;
+      setClientUpdateButton('checking');
+      if (await checkForClientUpdate(true) || net !== activeNetwork) return;
+    }
     refreshStellaPatch({ manual: true });
     return;
   }
@@ -4433,8 +4450,9 @@ $('btnClientUpdateAction')?.addEventListener('click', () => {
 
 function showClientVersionUpdateModal(info) {
   clientUpdateInfo = info;
-  const cv = $('clientUpdateCurrentVer'); if (cv) cv.textContent = info.versionKnown ? `v${info.installedVersion}` : 'Unknown';
-  const lv = $('clientUpdateLatestVer'); if (lv) lv.textContent = `v${info.latestVersion}`;
+  const byBuild = networkInfo().hasBuildCheck === true;
+  const cv = $('clientUpdateCurrentVer'); if (cv) cv.textContent = byBuild ? 'Older build' : info.versionKnown ? `v${info.installedVersion}` : 'Unknown';
+  const lv = $('clientUpdateLatestVer'); if (lv) lv.textContent = byBuild ? 'Latest build' : `v${info.latestVersion}`;
   const notes = $('clientUpdateNotes');
   if (notes) {
     let preface = '';
@@ -4443,7 +4461,9 @@ function showClientVersionUpdateModal(info) {
     } else if (info.sameVersionRebuilt) {
       preface = `The site rebuilt v${info.latestVersion} without changing the version number — your download doesn't match the current build fingerprint.\n\n`;
     }
-    notes.textContent = preface + formatPatchNotes(info.patchNotes);
+    notes.textContent = byBuild
+      ? `${networkInfo().label} has a newer build of the game than the one you have installed. Updating downloads the game again (about 3.8 GB) and replaces the installed game files.`
+      : preface + formatPatchNotes(info.patchNotes);
   }
   const status = $('clientUpdateStatus'); if (status) status.style.display = 'none';
   const nowBtn = $('clientVersionUpdateNowBtn');
@@ -4452,7 +4472,7 @@ function showClientVersionUpdateModal(info) {
 
   const qscC = $('qsc-client');
   if (qscC) qscC.classList.add('update-available');
-  const qi = $('qsInstalled'); if (qi) qi.textContent = `Update to v${info.latestVersion}`;
+  const qi = $('qsInstalled'); if (qi) qi.textContent = clientUpdateLabel(info);
   setClientUpdateButton('update', info);
 }
 
@@ -4466,30 +4486,45 @@ $('clientVersionUpdateNowBtn')?.addEventListener('click', () => {
   runClientDownload();
 });
 
+/// True if an update was found and offered.
 async function checkForClientUpdate(manual = false) {
+  const net = activeNetwork;
+  const byBuild = networkInfo(net).hasBuildCheck === true;
   try {
     const info = await window.radium?.checkClientUpdate();
+    // An answer about a network switched away from, or a game uninstalled or
+    // being replaced, while it was on its way.
+    if (net !== activeNetwork || !isInstalled || isDownloading) return false;
     if (!info?.success) {
       const reason = info?.error || 'Unknown error';
       if (manual) { addLog(`Client update check failed: ${reason}`, 'error', 'install'); toast(`Update check failed: ${reason}`, 'error', 4000); }
       setClientUpdateButton('check');
-      return;
+      return false;
     }
     if (!info.hasUpdate) {
+      // Stella's patch check comes next and says it is up to date for both.
+      if (byBuild) {
+        setClientUpdateButton('check');
+        return false;
+      }
       const curLabel = info.versionKnown ? `v${info.installedVersion}` : 'unknown version';
       if (manual) { addLog(`Client is up to date (${curLabel}, latest v${info.latestVersion || '—'}).`, 'ok', 'install'); toast('Client is up to date.', 'ok', 3000); }
       setClientUpdateButton('check');
-      return;
+      return false;
     }
     const fromLabel = info.versionKnown ? `v${info.installedVersion}` : 'unknown version';
     const changeNote = info.sameVersionRebuilt ? ' (same version, new build detected)' : '';
-    addLog(`Client update available: ${fromLabel} → v${info.latestVersion}${changeNote}`, 'warn', 'install');
+    addLog(byBuild
+      ? `${networkInfo(net).label} has a newer build of the game than the one installed.`
+      : `Client update available: ${fromLabel} → v${info.latestVersion}${changeNote}`, 'warn', 'install');
     toast('Client update available!', 'ok', 4000);
     showClientVersionUpdateModal(info);
+    return true;
   } catch (e) {
     console.error('checkClientUpdate error:', e);
     if (manual) toast('Update check failed.', 'error', 3000);
     setClientUpdateButton('check');
+    return false;
   }
 }
 
@@ -4570,7 +4605,8 @@ async function refreshStellaPatch({ manual = false } = {}) {
   stellaPatchCheckedAt = Date.now();
   stellaPatch = status;
   stellaPatchNetwork = net;
-  if (isInstalled) setClientUpdateButton('check');
+  // Not over a game update already found: the row offers to install that.
+  if (isInstalled) setClientUpdateButton(clientUpdateInfo?.hasUpdate ? 'update' : 'check', clientUpdateInfo);
   applyStellaPatchUI();
 
   const name = net === 'receos' ? 'Rec EOS' : 'Stella';
