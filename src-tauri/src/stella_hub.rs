@@ -570,11 +570,14 @@ async fn run_connection(app: &AppHandle, gen: u64) -> Result<(), String> {
 
 /// Note a lost or failed connection in the log. The same failure repeating on
 /// every retry is logged once every few minutes, with how many tries it has
-/// been; signing out or leaving Stella isn't a failure.
+/// been; signing out or leaving Stella isn't a failure, and neither is a Steam
+/// account with no Stella account yet (sign-in already says so, once).
 fn log_connection_error(gen: u64, e: &str, was_connected: bool, lasted: Duration, retry_in: Duration) {
-    if e == stella_api::SIGNED_OUT_ERROR || e == stella_api::NOT_IN_USE || !current(gen) {
+    if e == stella_api::SIGNED_OUT_ERROR || e == stella_api::NOT_IN_USE || e == stella_api::NO_ACCOUNT || !current(gen) {
         return;
     }
+    // The errors are sentences of their own; the message adds its own stop.
+    let e = e.trim_end_matches('.');
     let failures = with_hub(|h| {
         h.failures += 1;
         h.failures
