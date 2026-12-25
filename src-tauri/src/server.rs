@@ -29,8 +29,7 @@ pub(crate) fn http() -> &'static Client {
 /// Cloudflare lets through to its game API (see `stella_api`). Everything on
 /// `api.stellaonline.org` except `/download/*` is a 403 block page without it,
 /// so this is kept separate from [`http`] (whose `Radium-Launcher` UA is used
-/// for Radium's own API and Stella's open download paths) rather than switched
-/// per request.
+/// for Radium's own API) rather than switched per request.
 ///
 /// Idle connections are dropped after 20 seconds rather than reqwest's 90:
 /// Stella's edge closes them sooner than that, and a request sent down one it
@@ -177,24 +176,21 @@ pub async fn ping_server(url: String) -> Value {
         return json!({ "online": false, "latency": -1, "error": "Untrusted URL." });
     }
 
-    // Stella has no health route, and its downloads are all it serves. A HEAD
-    // on the patch answers 405 from Stella's own server (it allows GET only)
-    // without sending the file, which is proof enough that it is up. Only that
-    // (or a plain success) counts: a Cloudflare 5xx means Stella is down, and a
-    // Cloudflare 403 block page says nothing about Stella at all. This is the
-    // host the game's NameServer lives on (the patch points ns.rec.net here).
+    // Stella has no health route. Its name server, the API root, is the game's
+    // first contact (the patch points ns.rec.net here) and answers a small
+    // JSON map of its services, so a success there means the game can get in.
+    // A Cloudflare 5xx means Stella is down, and a 403 block page says nothing
+    // about Stella at all. The downloads live elsewhere, on Stella's R2.
     if is_stella {
         let start = Instant::now();
-        return match http()
-            .head(crate::stella::PATCH_URL)
-            .header("User-Agent", crate::stella::USER_AGENT)
+        return match http_client_besthttp()
+            .get("https://api.stellaonline.org/")
             .timeout(Duration::from_secs(5))
             .send()
             .await
         {
             Ok(resp) => json!({
-                "online": resp.status().is_success()
-                    || resp.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED,
+                "online": resp.status().is_success(),
                 "latency": start.elapsed().as_millis() as i64,
                 "status": resp.status().as_u16(),
             }),

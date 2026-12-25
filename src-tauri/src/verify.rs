@@ -1043,7 +1043,7 @@ fn range_client() -> Result<reqwest::Client, String> {
 
 /// Ask for the first byte. A 206 with the file's length means the server can
 /// send single files; anything else means it can't, and the response is
-/// dropped unread — for Stella's, that is the start of a 4.7 GB body.
+/// dropped unread — for a server like that, the start of a multi-GB body.
 async fn probe_ranges(http: &reqwest::Client, url: &str, user_agent: &'static str) -> Result<Option<RemoteZip>, String> {
     let response = tokio::time::timeout(
         download::RESPONSE_TIMEOUT,
@@ -1071,16 +1071,32 @@ async fn probe_ranges(http: &reqwest::Client, url: &str, user_agent: &'static st
 async fn fetch_range(http: &reqwest::Client, zip: &RemoteZip, start: u64, len: u64) -> Result<Vec<u8>, String> {
     use futures_util::StreamExt;
     let end = start + len - 1;
-    let response = tokio::time::timeout(
-        download::RESPONSE_TIMEOUT,
-        http.get(&zip.url)
-            .header("User-Agent", zip.user_agent)
-            .header(reqwest::header::RANGE, format!("bytes={}-{}", start, end))
-            .send(),
-    )
-    .await
-    .map_err(|_| "The download server stopped responding.".to_string())?
-    .map_err(|e| format!("Download request failed: {}", crate::net_error::describe(&e)))?;
+    let mut tries = 0;
+    let response = loop {
+        let response = tokio::time::timeout(
+            download::RESPONSE_TIMEOUT,
+            http.get(&zip.url)
+                .header("User-Agent", zip.user_agent)
+                .header(reqwest::header::RANGE, format!("bytes={}-{}", start, end))
+                .send(),
+        )
+        .await
+        .map_err(|_| "The download server stopped responding.".to_string())?
+        .map_err(|e| format!("Download request failed: {}", crate::net_error::describe(&e)))?;
+        // The whole file, still with the ETag the probe saw, is the server
+        // ignoring the range this once (Stella's R2 does, now and then): ask
+        // again rather than give up on the repair.
+        tries += 1;
+        let ignored_range = response.status() == reqwest::StatusCode::OK
+            && zip.etag.is_some()
+            && download::extract_etag(response.headers()) == zip.etag;
+        if ignored_range && tries < 3 {
+            drop(response);
+            tokio::time::sleep(std::time::Duration::from_secs(tries)).await;
+            continue;
+        }
+        break response;
+    };
     let headers = response.headers();
     if response.status() != reqwest::StatusCode::PARTIAL_CONTENT
         || download::parse_content_range_start(headers) != Some(start)

@@ -334,7 +334,17 @@ async fn try_piece(shared: &Shared, i: usize) -> Result<PieceEnd, TryError> {
         Ok(Ok(r)) => r,
     };
     let status = response.status();
-    if status == reqwest::StatusCode::OK || status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+    if status == reqwest::StatusCode::OK {
+        // If-Range asked for the piece only while the file keeps this ETag,
+        // so a whole file with a different one (or none) is a rebuilt zip.
+        // With the same one, the server just ignored the range: Stella's R2
+        // does that now and then (2026-12-18), and the next try gets the piece.
+        if crate::download::extract_etag(response.headers()).as_deref() == Some(shared.etag.as_str()) {
+            return Err(TryError::Retry("The download server sent the whole file instead of a piece.".into()));
+        }
+        return Err(TryError::Changed);
+    }
+    if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
         return Err(TryError::Changed);
     }
     if status != reqwest::StatusCode::PARTIAL_CONTENT {
@@ -451,6 +461,12 @@ mod tests {
     /// without, it ignores them and sends the whole file, like a server whose
     /// file changed (If-Range failing).
     async fn serve(body: Arc<Vec<u8>>, ranges: bool) -> String {
+        serve_with(body, ranges, false).await
+    }
+
+    /// `serve`, sending `ETag: "e"` with every reply. With `ignore_first`,
+    /// the first request gets the whole file (a 200) whatever it asked for.
+    async fn serve_with(body: Arc<Vec<u8>>, ranges: bool, ignore_first: bool) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -472,6 +488,8 @@ mod tests {
                     }
                     let req = String::from_utf8_lossy(&req).to_lowercase();
                     let range = req.lines().find_map(|l| l.strip_prefix("range: bytes=").map(str::to_string));
+                    let etag = if ignore_first { "ETag: \"e\"\r\n" } else { "" };
+                    let ranges = ranges && !(ignore_first && n == 0);
                     let (head, slice) = match (ranges, range) {
                         (true, Some(r)) => {
                             let (a, b) = r.trim().split_once('-').unwrap();
@@ -479,14 +497,14 @@ mod tests {
                             let b: usize = b.parse().unwrap();
                             (
                                 format!(
-                                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
-                                    b + 1 - a, a, b, body.len()
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\n{}Connection: close\r\n\r\n",
+                                    b + 1 - a, a, b, body.len(), etag
                                 ),
                                 &body[a..=b],
                             )
                         }
                         _ => (
-                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()),
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n", body.len(), etag),
                             &body[..],
                         ),
                     };
@@ -527,6 +545,30 @@ mod tests {
         .await;
         assert!(matches!(outcome, Ok(Outcome::Done)));
         assert_eq!(remaining(&saved), 0);
+        assert!(std::fs::read(&part).unwrap() == *body);
+        let _ = std::fs::remove_file(&part);
+    }
+
+    /// A whole file with the ETag the pieces are held to is the server
+    /// ignoring the range once, not a new build: that piece is asked again.
+    #[tokio::test]
+    async fn a_whole_file_with_the_same_etag_is_retried() {
+        let body = body(1000);
+        let url = serve_with(body.clone(), true, true).await;
+        let part = temp_part("ignored-range", 1000);
+        let outcome = fetch(
+            reqwest::Client::new(),
+            url,
+            "test",
+            "\"e\"".into(),
+            1000,
+            &part,
+            split(1000),
+            |_| {},
+            |_| {},
+        )
+        .await;
+        assert!(matches!(outcome, Ok(Outcome::Done)));
         assert!(std::fs::read(&part).unwrap() == *body);
         let _ = std::fs::remove_file(&part);
     }
