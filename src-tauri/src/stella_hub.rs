@@ -408,9 +408,12 @@ fn status_of(h: &Hub, id: i64) -> (&'static str, Option<&Presence>) {
     (status, live)
 }
 
-/// Start the hub task unless it is already running, or Stella isn't in use.
+/// Start the hub task unless it is already running, Stella isn't in use, or
+/// Stella's sign-in is off ([`stella_api::SIGN_IN_OFF`]): the hub needs that
+/// sign-in, and without it only retried and logged an error every few
+/// seconds (seen in the launcher, 2026-12-21).
 pub(crate) fn ensure_running(app: AppHandle) {
-    if !stella_api::in_use() {
+    if !stella_api::in_use() || stella_api::SIGN_IN_OFF.is_some() {
         return;
     }
     let start = with_hub(|h| {
@@ -567,11 +570,14 @@ async fn run_connection(app: &AppHandle, gen: u64) -> Result<(), String> {
 
 /// Note a lost or failed connection in the log. The same failure repeating on
 /// every retry is logged once every few minutes, with how many tries it has
-/// been; signing out or leaving Stella isn't a failure.
+/// been; signing out or leaving Stella isn't a failure, and neither is a Steam
+/// account with no Stella account yet (sign-in already says so, once).
 fn log_connection_error(gen: u64, e: &str, was_connected: bool, lasted: Duration, retry_in: Duration) {
-    if e == stella_api::SIGNED_OUT_ERROR || e == stella_api::NOT_IN_USE || !current(gen) {
+    if e == stella_api::SIGNED_OUT_ERROR || e == stella_api::NOT_IN_USE || e == stella_api::NO_ACCOUNT || !current(gen) {
         return;
     }
+    // The errors are sentences of their own; the message adds its own stop.
+    let e = e.trim_end_matches('.');
     let failures = with_hub(|h| {
         h.failures += 1;
         h.failures
@@ -895,6 +901,10 @@ fn count_online(h: &Hub) -> usize {
 /// with `counting` (just connected), `paused` (the game is running; see the
 /// module docs) or `error`.
 pub fn player_count(app: AppHandle) -> Value {
+    // The count is heard on the hub, which needs Stella's sign-in: none to give.
+    if let Some(off) = stella_api::SIGN_IN_OFF {
+        return json!({ "success": false, "error": off });
+    }
     if stella_api::signed_out() {
         return json!({ "success": false, "signedOut": true, "error": stella_api::SIGNED_OUT_ERROR });
     }

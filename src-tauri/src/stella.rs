@@ -19,7 +19,7 @@
 //! * at launch the file on disk must still hash to the build the user
 //!   accepted (`config.stella.patchSha256`), or nothing is injected.
 //!
-//! Both downloads are refused by Stella's Cloudflare without their launcher's
+//! Both downloads are refused by Stella's Cloudflare without the game's
 //! User-Agent, so every request here sends [`USER_AGENT`].
 
 use std::path::{Path, PathBuf};
@@ -33,15 +33,20 @@ use tauri::Emitter;
 use crate::config;
 use crate::download::sha256_of;
 
-/// The full Windows client, a zip of about 4.7 GB (8.6 GB extracted). Served
-/// chunked, with no length, ETag or range support.
-pub const CLIENT_URL: &str = "https://api.stellaonline.org/download/latestwindowsbuild";
+/// The full Windows client, a zip on Stella's R2 bucket: 3.77 GB on
+/// 2026-12-18 (Last-Modified 2026-12-10), with a length, an ETag and byte
+/// ranges, so it downloads in pieces and resumes. These are the addresses
+/// Stella's own launcher uses. The old `api.stellaonline.org/download/
+/// latestwindowsbuild` became a 404 when this build came out, and
+/// `latestpcpatch` there still serves an older patch.
+pub const CLIENT_URL: &str = "https://r2cdn.stellaonline.org/builds/StellaWindows.zip";
 
-/// The current patch DLL.
-pub const PATCH_URL: &str = "https://api.stellaonline.org/download/latestpcpatch";
+/// The current patch DLL, next to the client.
+pub const PATCH_URL: &str = "https://r2cdn.stellaonline.org/builds/StellaPatch.dll";
 
-/// Stella's Cloudflare lets downloads through only with this User-Agent.
-pub const USER_AGENT: &str = "Stella Launcher/1.0";
+/// Stella's Cloudflare lets downloads through only with this User-Agent (the
+/// game's own, as for its API: anything else is a 403 block page on R2).
+pub const USER_AGENT: &str = crate::stella_api::USER_AGENT;
 
 /// Patch builds checked by hand, lowercase hex SHA-256. These install without
 /// a prompt; anything else waits for the user to press UPDATE.
@@ -56,7 +61,7 @@ pub const PINNED_PATCH_SHA256: &[&str] =
 /// Name the patch is stored under, in `<app data>/stella/`.
 const PATCH_FILE: &str = "Stella2024.dll";
 
-/// Largest patch this will accept. The real one is 1.3 MB.
+/// Largest patch this will accept. The real one is under 1.5 MB.
 const MAX_PATCH_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The event the UPDATE progress bar listens to.
@@ -591,5 +596,36 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(!stored_patch_matches(&path, &accepted));
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// The client on R2 answers the download's own request with a byte range,
+    /// a length and an ETag, so it is fetched in pieces and resumes.
+    /// `cargo test -- --ignored the_live_client`.
+    #[tokio::test]
+    #[ignore = "network"]
+    async fn the_live_client_supports_ranges() {
+        let http = reqwest::Client::builder().https_only(true).no_gzip().no_brotli().build().unwrap();
+        let res = http
+            .get(CLIENT_URL)
+            .header("User-Agent", crate::download::download_user_agent(crate::config::Network::Stella))
+            .header(reqwest::header::RANGE, "bytes=0-3")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        assert!(res.headers().contains_key(reqwest::header::ETAG));
+        let total = crate::download::parse_content_range_total(res.headers()).unwrap();
+        assert!(total > 1_000_000_000, "{total}");
+        assert_eq!(res.bytes().await.unwrap().as_ref(), b"PK\x03\x04");
+    }
+
+    /// The live patch downloads and passes the DLL check.
+    /// `cargo test -- --ignored the_live_patch`.
+    #[tokio::test]
+    #[ignore = "network"]
+    async fn the_live_patch_downloads() {
+        let bytes = fetch_patch(|_, _| {}).await.unwrap();
+        assert!(looks_like_x64_dll(&bytes));
+        println!("live patch sha256 {}", sha256_of(&bytes));
     }
 }

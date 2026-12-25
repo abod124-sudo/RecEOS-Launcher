@@ -7,6 +7,7 @@ output=${3:?Output directory required}
 # then hang taking a snapshot after scrolling. Nest Weston on isolated Xvfb
 # instead: its X11 backend supplies virtual pointer/keyboard devices while the
 # application still uses native Wayland (or Weston's XWayland for AppImage).
+# A Weston without that backend runs headless with a fake seat (see below).
 if [ "$display" = wayland ] && [ "${RECEOS_WESTON_X11_READY:-}" != 1 ]; then
   exec xvfb-run -a env RECEOS_WESTON_X11_READY=1 bash "$0" "$@"
 fi
@@ -33,7 +34,14 @@ done
 test -S "$XDG_RUNTIME_DIR/pulse-native"
 export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse-native"
 if [ "$display" = wayland ]; then
-  weston --backend=x11-backend.so --use-pixman --socket=wayland-validation --idle-time=0 --xwayland \
+  # Arch's Weston 16 is built without the X11 backend. Its headless backend can
+  # supply the pointer and keyboard itself (--fake-seat), which older ones can't.
+  backend=(--backend=x11-backend.so)
+  if [ -z "$(find /usr/lib -path '*/libweston-*/x11-backend.so' -print -quit)" ]; then
+    backend=(--backend=headless-backend.so --fake-seat)
+  fi
+  echo "Weston: ${backend[*]}"
+  weston "${backend[@]}" --use-pixman --socket=wayland-validation --idle-time=0 --xwayland \
     --width=1280 --height=800 --log="$output/weston.log" &
   compositor=$!
   for attempt in {1..50}; do

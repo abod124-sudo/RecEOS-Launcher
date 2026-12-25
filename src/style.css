@@ -1508,6 +1508,10 @@ body.has-home-banner .home-hero-name {
 
 /* A network with no rooms or people API (Stella) has no ROOMS or PEOPLE. */
 body.network-no-social .network-social-only { display: none !important; }
+/* Stella while its sign-in is off (NETWORKS.stella.signInOff): the account
+   button, notifications and friends all need that sign-in. */
+body.network-sign-in-off .account-slot.network-only-stella,
+body.network-sign-in-off .network-has-friends { display: none !important; }
 
 /* ── Steam-style game UPDATE ──────────────────────────────────────────
    Stella's patch update takes PLAY's place, drawn like Steam's library

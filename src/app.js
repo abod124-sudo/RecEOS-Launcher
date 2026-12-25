@@ -233,7 +233,14 @@ const NETWORKS = {
     // Stella's game API (rooms, people, profiles) is reached by signing in with
     // the player's Steam account — see stella_api.rs. Rooms and People are live;
     // there is no network-wide photo feed, and presence exists only for friends.
-    hasSocial: true,
+    // Off while signInOff is set: every one of them needs the sign-in.
+    hasSocial: false,
+    // Stella's sign-in now requires its anti-cheat (2026-12-21), so the launcher
+    // no longer signs in (stella_api::SIGN_IN_OFF refuses it too): Rooms, People,
+    // the account button, friends and notifications are hidden. PLAY and the
+    // game/patch install and updates don't need it and stay. Delete this and
+    // set hasSocial back to true (with SIGN_IN_OFF = None) to bring them back.
+    signInOff: "Stella's sign-in now requires its anti-cheat, so the launcher can't sign in to Stella for you. You can still play Stella from here.",
     hasFilters: true,
     // Sorted in the backend over the whole room list (stella_api::sort_rooms).
     hasSort: true,
@@ -248,14 +255,7 @@ const NETWORKS = {
     needsConfiguredDownloadUrl: false,
     // The client is patched at launch; the patch has its own UPDATE button.
     hasPatch: true,
-    patchLabel: "Stella's patch",
-    // Off: Stella now requires its own anti-cheat, which the launcher's way of
-    // starting and patching its game doesn't go through (2026-12-21). Greyed
-    // out like Radium's maintenance: it can't be picked, a launcher left on it
-    // starts on Rec EOS, and so nothing of Stella's runs (rooms, people,
-    // friends, sign-in, patch): all of it is only used with Stella picked.
-    // Delete this line to bring Stella back.
-    maintenance: "Stella now requires its anti-cheat, so it can't be played from this launcher."
+    patchLabel: "Stella's patch"
   }
 };
 
@@ -4197,8 +4197,7 @@ async function runClientDownload({ resuming = false } = {}) {
     addLog({
       radium: 'Starting download from recroom.baby (downloads page)...',
       vanilla: "Downloading Vanilla from Vanilla's file server (cdn.vanillarec.net, about 7.7 GB)...",
-      // Sent without a length, so the bar can't show a percentage.
-      stella: "Starting download from Stella (about 4.7 GB; Stella's server doesn't send the size)...",
+      stella: "Downloading Stella from Stella's file server (r2cdn.stellaonline.org, about 3.8 GB)...",
       receos: 'Starting download of the Rec EOS client from cdn.rec-eos.com (about 3.1 GB)...',
     }[activeNetwork] || 'Starting download...', 'info', 'install');
     toast('Download started!', 'info', 2500);
@@ -5106,7 +5105,7 @@ async function runRepair(count) {
 
   if (r?.needsFullDownload) {
     await endClientTask();
-    const size = r.total ? formatBytes(r.total) : (activeNetwork === 'stella' ? 'about 4.7 GB' : 'the whole client');
+    const size = r.total ? formatBytes(r.total) : (activeNetwork === 'stella' ? 'about 3.8 GB' : 'the whole client');
     // Either way the repair reads the client only as far as the last damaged
     // file. With the files' places in the zip recorded at install, how far
     // that is is known up front; without, it is found on the way.
@@ -5690,6 +5689,16 @@ async function updatePlayerCount(silent = false) {
   if (!qsPlayers) return;
   clearTimeout(playerCountRetry);
   const seq = ++playerCountSeq;
+  // Stella's count is heard over its sign-in (stella_hub); with sign-in off
+  // there is none to ask for, and asking only logged an error each time.
+  if (networkInfo().signInOff) {
+    qsPlayers.textContent = 'Unavailable';
+    if (qscPlayers) {
+      qscPlayers.classList.add('offline');
+      qscPlayers.classList.remove('online');
+    }
+    return;
+  }
   if (!silent) {
     qsPlayers.textContent = 'Loading…';
     addLog('Fetching online player count...', 'info', 'server');
@@ -6575,6 +6584,7 @@ function trayFriends() {
   if (activeNetwork === 'stella' && !stellaPlayer) {
     return { note: stellaAuthPending ? 'Signing in…'
       : stellaAuthError === STELLA_NO_ACCOUNT ? 'Play Stella once to make your account.'
+      : stellaAuthError === STELLA_BLOCKED ? "Stella doesn't let the launcher sign in."
       : 'Log in to Stella to see your friends.' };
   }
   const res = stellaFriendsRes;
@@ -7126,6 +7136,9 @@ $('btnCheckUpdates')?.addEventListener('click', async () => {
 /// Apply everything that is purely presentational about a network. Split out
 /// from setNetwork() so startup can brand the UI without triggering a reload
 /// of data that init() is about to fetch anyway.
+/// Networks whose sign-in-off notice was shown this session.
+const signInOffNoticed = new Set();
+
 function applyNetworkUI(name) {
   activeNetwork = NETWORKS[name] ? name : 'receos';
   const info = networkInfo();
@@ -7134,6 +7147,14 @@ function applyNetworkUI(name) {
     document.body.classList.toggle(`network-${name}`, activeNetwork === name);
   }
   document.body.classList.toggle('network-no-social', info.hasSocial === false);
+  document.body.classList.toggle('network-sign-in-off', !!info.signInOff);
+  // Once a session, on the network whose sign-in is off: why its Rooms,
+  // People and account are gone.
+  if (info.signInOff && !signInOffNoticed.has(activeNetwork)) {
+    signInOffNoticed.add(activeNetwork);
+    addLog(info.signInOff, 'info', 'launcher');
+    setTimeout(() => toast(info.signInOff, 'info', 8000), 900);
+  }
   // The UPDATE button belongs to the network it was checked for (Stella or
   // Rec EOS); another network never inherits it.
   if (stellaPatchNetwork !== activeNetwork && !stellaPatchUpdating) {
@@ -7834,6 +7855,9 @@ const STELLA_NOT_IN_USE = 'Stella signs in when you open it.';
 const STELLA_NO_ACCOUNT = 'This Steam account has no Stella account yet.';
 /// How the launcher says so, wherever it does.
 const STELLA_NO_ACCOUNT_TEXT = "Your Steam account doesn't have a Stella account yet. Play Stella once to make one.";
+/// What a sign-in answers when Stella turns the launcher away (`stella_api::BLOCKED`):
+/// it now lets only its own game sign in. Shown as it is, wherever it comes up.
+const STELLA_BLOCKED = "Stella now lets only its own game sign in, so the launcher can't show your rooms, people or friends. PLAY still works.";
 let stellaAuthPending = false;
 /// Why the last sign-in failed, if it did.
 let stellaAuthError = '';
@@ -7927,6 +7951,7 @@ function applyStellaAuth(player) {
 /// (Steam not running, say) just leaves LOG IN; pressing it says why.
 async function refreshStellaAuth() {
   if (activeNetwork !== 'stella' || stellaPlayer || stellaAuthPending) return;
+  if (NETWORKS.stella.signInOff) return; // nothing to sign in to (see NETWORKS.stella)
   stellaAuthPending = true;
   renderStellaAccount();
   let state = null;
@@ -7960,7 +7985,8 @@ async function stellaSignIn({ quiet = false } = {}) {
     if (quiet) return;
     toast(stellaAuthError === STEAM_NOT_RUNNING ? "Steam isn't running. Start Steam, then try again."
       : stellaAuthError === STELLA_NO_ACCOUNT ? STELLA_NO_ACCOUNT_TEXT
-      : `Stella sign-in failed: ${e}`, stellaAuthError === STELLA_NO_ACCOUNT ? 'info' : 'error', 6000);
+      : stellaAuthError === STELLA_BLOCKED ? STELLA_BLOCKED
+      : `Stella sign-in failed: ${e}`, [STELLA_NO_ACCOUNT, STELLA_BLOCKED].includes(stellaAuthError) ? 'info' : 'error', 6000);
   }
 }
 
@@ -8599,6 +8625,7 @@ function renderStellaFriendsInto(list, count, res, isTab) {
     count.textContent = '';
     note(stellaAuthPending ? 'Signing in…'
       : stellaAuthError === STELLA_NO_ACCOUNT ? STELLA_NO_ACCOUNT_TEXT
+      : stellaAuthError === STELLA_BLOCKED ? STELLA_BLOCKED
       : 'Log in to Stella to see your friends.');
     return;
   }
@@ -11535,6 +11562,11 @@ function listErrorHtml(res, what) {
       ? '<br><button type="button" class="btn-refresh stella-login-prompt" data-stella-play>PLAY STELLA</button>'
       : '';
     return `${escapeHtml(STELLA_NO_ACCOUNT_TEXT)}${play}`;
+  }
+  if (res?.error === STELLA_BLOCKED) {
+    // Friends and the tray say so too.
+    stellaAuthError = STELLA_BLOCKED;
+    return escapeHtml(STELLA_BLOCKED);
   }
   return `Error: ${escapeHtml(res?.error || `Failed to fetch ${what}`)}`;
 }
