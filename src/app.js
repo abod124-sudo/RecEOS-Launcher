@@ -12873,11 +12873,13 @@ async function loadWeekly() {
   state.hidden = res.completed == null;
   state.classList.toggle('is-done', res.completed === true);
   state.textContent = res.completed ? 'Earned' : 'Not earned yet';
+  // How many of the week's challenges earn the skin (three of five; an older server doesn't say and wants them all).
+  const total = (res.challenges || []).length;
+  const required = Math.min(Number(res.required) || total, total);
+  const howTo = `Finish ${required < total ? `any ${required}` : 'all'} of this week's challenges in game to earn it.`;
   $('weeklySkinNote').textContent = res.completed
     ? "You finished this week's challenges. The skin is in your inventory."
-    : res.completed === false
-      ? "Finish all of this week's challenges in game to earn it."
-      : "Finish all of this week's challenges in game to earn it. Log in to see whether you have.";
+    : res.completed === false ? howTo : `${howTo} Log in to see whether you have.`;
 
   const list = $('weeklyChallenges');
   list.replaceChildren(...(res.challenges || []).map(c => {
@@ -12908,8 +12910,8 @@ async function loadWeekly() {
   const known = challenges.length > 0 && challenges.every(c => typeof c.done === 'boolean');
   const finished = challenges.filter(c => c.done === true).length;
   $('weeklyProgress').hidden = !known;
-  $('weeklyProgressFill').style.width = known ? `${Math.round(finished / challenges.length * 100)}%` : '0';
-  $('weeklyProgressText').textContent = known ? `${finished} of ${challenges.length} done` : '';
+  $('weeklyProgressFill').style.width = known ? `${Math.round(Math.min(finished / required, 1) * 100)}%` : '0';
+  $('weeklyProgressText').textContent = known ? `${Math.min(finished, required)} of ${required} done` : '';
   $('weeklyHint').textContent = known ? 'Ticked off as you finish them in game' : 'Log in to see which you have finished';
   reward.hidden = false;
   group.hidden = !list.children.length;

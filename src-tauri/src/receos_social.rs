@@ -767,6 +767,12 @@ pub async fn receos_weekly(app: AppHandle) -> Value {
         },
         false => crate::receos_api::weekly().await,
     };
+    weekly_answer(data)
+}
+
+/// What the Weekly tab gets. `required`: how many of the challenges earn the
+/// skin, null from a server that doesn't say.
+fn weekly_answer(data: Result<Value, String>) -> Value {
     match data {
         Ok(d) if d["challenges"].is_array() => json!({
             "success": true,
@@ -774,6 +780,7 @@ pub async fn receos_weekly(app: AppHandle) -> Value {
             "startAt": d["startAt"],
             "endAt": d["endAt"],
             "challenges": d["challenges"],
+            "required": d["required"],
             "skin": d["skin"],
             "completed": d["completed"],
         }),
@@ -828,6 +835,15 @@ mod tests {
         assert_eq!(n["message"], "RecCenter");
         assert_eq!(n["senderName"], "Bob");
         assert_eq!(n["messageId"], 5);
+    }
+
+    #[test]
+    fn weekly_says_how_many_challenges_are_needed() {
+        let v = weekly_answer(Ok(json!({ "week": 364, "challenges": [{}, {}, {}, {}, {}], "required": 3 })));
+        assert_eq!(v["success"], true);
+        assert_eq!(v["required"], 3);
+        assert!(weekly_answer(Ok(json!({ "challenges": [] })))["required"].is_null());
+        assert_eq!(weekly_answer(Ok(json!({})))["success"], false);
     }
 
     #[test]
