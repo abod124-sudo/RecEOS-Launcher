@@ -692,6 +692,10 @@ impl Runtime {
             let existing = std::env::var("WINEDLLOVERRIDES").unwrap_or_default();
             cmd.env("WINEDLLOVERRIDES", format!("{existing};{native_override}"));
         }
+        if self.network == Network::RecEos {
+            // Wine hands it on, and it closes the game (game::blocks_receos).
+            cmd.env_remove("COR_ENABLE_PROFILING");
+        }
         if self.opengl {
             cmd.env("PROTON_USE_WINED3D", "1");
         }
@@ -2134,6 +2138,8 @@ name=com.valvesoftware.Steam
             .unwrap()
             .ends_with("version=n,b"));
         assert_eq!(env["LD_LIBRARY_PATH"], None);
+        // Dropped for Rec EOS, which closes when Wine hands it on.
+        assert_eq!(env["COR_ENABLE_PROFILING"], None);
         runtime.network = Network::Vanilla;
         let vanilla = runtime.command("run").unwrap();
         let overrides = vanilla
@@ -2145,7 +2151,7 @@ name=com.valvesoftware.Steam
         assert!(overrides.ends_with("winhttp=n,b"));
         assert!(vanilla
             .get_envs()
-            .all(|(name, _)| name != "PROTON_USE_WINED3D"));
+            .all(|(name, _)| name != "PROTON_USE_WINED3D" && name != "COR_ENABLE_PROFILING"));
         runtime.opengl = true;
         let opengl = runtime.command("run").unwrap();
         assert!(opengl

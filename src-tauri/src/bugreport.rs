@@ -427,7 +427,7 @@ fn game_log(app: &tauri::AppHandle) -> Option<GameLog> {
         Some((String::from_utf8_lossy(&bytes).into_owned(), modified))
     };
     // Every log BepInEx has left, newest first. When LogOutput.log is held
-    // open it writes LogOutput.log.1 (and on) instead, so the newest of them
+    // open it writes LogOutput.1.log (and on) instead, so the newest of them
     // is the one about the last start.
     let mut logs: Vec<(String, SystemTime)> = std::fs::read_dir(&bepinex)
         .into_iter()
@@ -442,7 +442,7 @@ fn game_log(app: &tauri::AppHandle) -> Option<GameLog> {
     logs.sort_by(|a, b| b.1.cmp(&a.1));
     let newest_output = logs
         .iter()
-        .find(|(n, _)| n.to_ascii_lowercase().starts_with("logoutput.log"))
+        .find(|(n, _)| crate::game::is_bepinex_output_log(n))
         .map(|(n, _)| n.clone());
     let log = newest_output.as_deref().and_then(|n| read(n).map(|(t, m)| (n.to_string(), t, m)));
     let errors = read("ErrorLog.log").map(|(t, _)| t).filter(|t| !t.trim().is_empty());
@@ -503,6 +503,10 @@ fn game_log(app: &tauri::AppHandle) -> Option<GameLog> {
         }
     );
     text += &format!("Doorstop : target_assembly = {doorstop_target}\n");
+    if let Some(v) = std::env::var_os("COR_ENABLE_PROFILING") {
+        // Closes RecEOS.dll up to build 202612251530 as it loads, unless the launcher starts the game.
+        text += &format!("Profiler : COR_ENABLE_PROFILING = {} on this PC (the launcher starts the game without it)\n", v.to_string_lossy());
+    }
     text += &format!(
         "Config   : {}\n",
         match (&cfg_text, switched_off.is_empty()) {

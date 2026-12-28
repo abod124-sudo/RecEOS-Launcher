@@ -598,6 +598,7 @@ function withoutBackdrop(cfg) {
     openUrl:    (url)  => platformCapabilities.linux ? invoke('open_linux_url', { url }) : open(url),
     getVersion: ()     => invoke('get_version'),
     checkSteam: ()     => invoke('check_steam'),
+    steamState: ()     => invoke('steam_state'),
     checkRequiredSteamApp: () => invoke('check_required_steam_app'),
     checkSmartAppControl: () => invoke('check_smart_app_control'),
     getPlatformCapabilities: () => invoke('get_platform_capabilities'),
@@ -5820,11 +5821,36 @@ function setGameRunning(running) {
 }
 
 // Steam Modal actions
-function showSteamModal() {
+/// Whether the game closes itself without Steam, so starting it anyway only
+/// looks like a launcher that doesn't work. (Linux keeps "Launch Anyway": a
+/// Steam in a sandbox can be there without the launcher seeing it.)
+function steamIsRequired() {
+  return activeNetwork === 'receos' && !platformCapabilities.linux;
+}
+
+/// Counts up whenever the Steam dialog opens or closes, which ends a wait for
+/// Steam started from it.
+let steamWaitSeq = 0;
+let steamInstalled = true;
+
+function showSteamModal(state = null) {
+  steamWaitSeq++;
+  const required = steamIsRequired();
+  const name = networkName();
+  steamInstalled = !(required && state?.installed === false);
+  $('steamModalText').textContent = !steamInstalled
+    ? `Steam isn't installed on this PC, and ${name} can't start without it. Install Steam (it's free), sign in, then press PLAY. You don't need to own Rec Room.`
+    : required
+      ? `Steam isn't running. ${name} closes right away without it. Start Steam and sign in; you don't need to own Rec Room.`
+      : `Steam is not currently running. Steam must be running to play ${name}.`;
+  $('steamAnywayBtn').style.display = required ? 'none' : '';
+  $('steamLaunchBtn').disabled = false;
+  $('steamLaunchBtn').textContent = steamInstalled ? 'Launch Steam & Play' : 'Get Steam';
   showModal($('steamModal'));
 }
 
 function hideSteamModal(cancelLaunch = true) {
+  steamWaitSeq++;
   hideModal($('steamModal'));
   if (cancelLaunch) isGameLaunching = false;
 }
@@ -6071,7 +6097,53 @@ $('steamAnywayBtn')?.addEventListener('click', () => {
   executeLaunch();
 });
 
+/// Rec EOS: starts Steam and holds the game back until Steam is signed in.
+/// Steam takes longer than a few seconds to get there, longer still when it
+/// updates or asks for a password, and a game started before that closes.
+/// Closing the dialog cancels.
+async function startSteamThenPlay() {
+  const seq = ++steamWaitSeq;
+  const btn = $('steamLaunchBtn');
+  btn.disabled = true;
+  btn.textContent = 'Waiting for Steam...';
+  $('steamModalText').textContent = `Starting Steam. ${networkName()} starts by itself once you're signed in to Steam.`;
+  addLog('Launching Steam and waiting until it is signed in...', 'info', 'game');
+  window.radium?.openUrl('steam://');
+  const startedAt = Date.now();
+  let runningSince = 0;
+  for (;;) {
+    await sleep(1500);
+    if (seq !== steamWaitSeq) return;
+    const s = await window.radium?.steamState().catch(() => null);
+    if (seq !== steamWaitSeq) return;
+    runningSince = s?.running ? (runningSince || Date.now()) : 0;
+    // Signed in, or Steam doesn't say: then its first 15 s are for that.
+    if (s?.running && (s.signedIn === true || (s.signedIn == null && Date.now() - runningSince > 15000))) {
+      addLog('Steam is running and signed in.', 'ok', 'game');
+      hideSteamModal(false);
+      executeLaunch();
+      return;
+    }
+    if (Date.now() - startedAt > 180000) {
+      addLog(s?.running ? 'Steam is open but not signed in after 3 minutes.' : "Steam didn't start within 3 minutes.", 'warn', 'game');
+      btn.disabled = false;
+      btn.textContent = 'Try Again';
+      $('steamModalText').textContent = s?.running
+        ? 'Steam is open but not signed in. Sign in to Steam, then try again.'
+        : "Steam didn't start. Open it yourself, sign in, then try again.";
+      return;
+    }
+  }
+}
+
 $('steamLaunchBtn')?.addEventListener('click', async () => {
+  if (activeNetwork === 'receos') {
+    if (steamInstalled) { startSteamThenPlay(); return; }
+    addLog('Opening the Steam download page...', 'info', 'game');
+    window.radium?.openUrl('https://store.steampowered.com/about/');
+    hideSteamModal(true);
+    return;
+  }
   hideSteamModal(false);
   addLog('Launching Steam...', 'info', 'game');
   toast('Launching Steam...', 'info', 2000);
@@ -6092,7 +6164,12 @@ async function checkSteamAndLaunch() {
     addLog('Steam is running.', 'ok', 'game');
     executeLaunch();
   } else {
-    if (config.disableWarnings === true) {
+    if (steamIsRequired()) {
+      // Shown even with warnings off: the game can't run without Steam.
+      const state = await window.radium?.steamState().catch(() => null);
+      addLog(state?.installed === false ? "Steam isn't installed on this PC. Prompting user..." : 'Steam is not running. Prompting user...', 'info', 'game');
+      showSteamModal(state);
+    } else if (config.disableWarnings === true) {
       addLog('Steam is not running. Warning skipped (disabled by user).', 'info', 'game');
       executeLaunch();
     } else {
