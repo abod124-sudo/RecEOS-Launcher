@@ -311,7 +311,7 @@ pub async fn receos_loader_diagnosis(app: tauri::AppHandle) -> Value {
             .into_iter()
             .flatten()
             .flatten()
-            .any(|e| e.file_name().to_string_lossy().to_ascii_lowercase().starts_with("logoutput.log"));
+            .any(|e| crate::game::is_bepinex_start_log(&e.file_name().to_string_lossy()));
         (problem, steam, ever)
     })
     .await

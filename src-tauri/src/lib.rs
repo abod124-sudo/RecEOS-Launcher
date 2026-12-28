@@ -181,6 +181,7 @@ pub fn run() {
             game::kill_game,
             game::check_game_running,
             game::check_steam,
+            game::steam_state,
             game::check_required_steam_app,
             game::check_smart_app_control,
             // Stella's patch

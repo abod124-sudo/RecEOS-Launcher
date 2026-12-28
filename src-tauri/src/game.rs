@@ -362,13 +362,58 @@ fn reg_dword(hive: windows_sys::Win32::System::Registry::HKEY, path: &str, value
     (rc == ERROR_SUCCESS).then_some(data)
 }
 
+/// Whether a registry key is there and can be read.
+#[cfg(target_os = "windows")]
+fn reg_exists(hive: windows_sys::Win32::System::Registry::HKEY, path: &str) -> bool {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, HKEY, KEY_READ};
+
+    let path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: `path` is NUL-terminated, and a key that opened is closed.
+    unsafe {
+        let found = RegOpenKeyExW(hive, path.as_ptr(), 0, KEY_READ, &mut key) == ERROR_SUCCESS;
+        if found {
+            RegCloseKey(key);
+        }
+        found
+    }
+}
+
 // ─── Tauri Commands ───────────────────────────────────────────────────────────
 
-/// Whether a game this launcher installed — either network's — is running.
+/// Variables a Rec EOS game must not inherit.
+///
+/// `DOORSTOP_*`: Doorstop marks a process it has loaded into with them and
+/// skips any process that already has them, so the game would start unmodded.
+///
+/// `COR_ENABLE_PROFILING`: a .NET Framework setting that some software leaves
+/// on for the whole PC. The game's .NET 6 ignores it, but the anti-debug check
+/// in RecEOS.dll (up to build 202612251530) ends the game as the mod loads when it is
+/// 1: every start closed after a few seconds with nothing on screen.
+pub fn blocks_receos(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    name.starts_with("DOORSTOP_") || name == "COR_ENABLE_PROFILING"
+}
+
+/// Whether `name`, in the `BepInEx` folder, is a log BepInEx opens as it
+/// starts. `ErrorLog.log` comes first; `LogOutput.log` only after the interop
+/// files are checked, which on a slow disk took more than 30 s and read as
+/// "never started". When `LogOutput.log` is held open it is `LogOutput.1.log`.
+pub fn is_bepinex_start_log(name: &str) -> bool {
+    name.eq_ignore_ascii_case("ErrorLog.log") || is_bepinex_output_log(name)
+}
+
+/// `LogOutput.log`, or `LogOutput.1.log` and on.
+pub fn is_bepinex_output_log(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("logoutput.") && name.contains(".log")
+}
+
 /// Rec EOS: has BepInEx started since `since_ms` (Unix ms, the launch)? It
-/// rewrites `BepInEx/LogOutput.log` (or `.log.1` and on, when that is held
-/// open) the moment it starts, so a game that has run a while with none newer
-/// than the launch is plain Rec Room. Answers `{ started, running }`.
+/// rewrites its logs (see [`is_bepinex_start_log`]) as it starts, so a game
+/// that has run a while with none newer than the launch is plain Rec Room.
+/// Answers `{ started, running }`.
 #[tauri::command]
 pub fn receos_bepinex_started(app: tauri::AppHandle, since_ms: u64) -> serde_json::Value {
     let cfg = config::current(&app);
@@ -378,13 +423,14 @@ pub fn receos_bepinex_started(app: tauri::AppHandle, since_ms: u64) -> serde_jso
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| e.file_name().to_string_lossy().to_ascii_lowercase().starts_with("logoutput.log"))
+        .filter(|e| is_bepinex_start_log(&e.file_name().to_string_lossy()))
         .filter_map(|e| e.metadata().and_then(|m| m.modified()).ok())
         // A second of slack for file systems that keep coarse times.
         .any(|m| m + std::time::Duration::from_secs(1) >= since);
     json!({ "started": started, "running": game_running(&app) })
 }
 
+/// Whether a game this launcher installed — either network's — is running.
 pub fn game_running(app: &tauri::AppHandle) -> bool {
     client_running(&GAME_EXES, &client_dirs(app))
 }
@@ -405,6 +451,27 @@ pub fn rec_room_running() -> bool {
 #[tauri::command(async)]
 pub fn check_steam() -> bool {
     any_process_running(&["steam.exe"])
+}
+
+/// What Rec EOS needs of Steam, which the game closes without:
+/// `{ running, signedIn, installed }`. `signedIn` and `installed` are null
+/// where they can't be told (not Windows, or Steam never wrote the value).
+#[tauri::command(async)]
+pub fn steam_state() -> serde_json::Value {
+    let running = check_steam();
+    #[cfg(target_os = "windows")]
+    let (signed_in, installed) = {
+        use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
+        // The account Steam is signed in to; 0 while it is on its sign-in window.
+        let user = reg_dword(HKEY_CURRENT_USER, r"Software\Valve\Steam\ActiveProcess", "ActiveUser");
+        // Steam's installer registers the steam:// links the launcher starts it with.
+        let installed = running || reg_exists(HKEY_CURRENT_USER, r"Software\Classes\steam\Shell\Open\Command")
+            || reg_exists(windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE, r"Software\Classes\steam\Shell\Open\Command");
+        (user.map(|u| u != 0), Some(installed))
+    };
+    #[cfg(not(target_os = "windows"))]
+    let (signed_in, installed): (Option<bool>, Option<bool>) = (None, None);
+    json!({ "running": running, "signedIn": signed_in, "installed": installed })
 }
 
 /// Returns true if the required Rec Room Steam app (appid 92) is installed,
@@ -1262,11 +1329,8 @@ fn launch_game_impl(
             cmd.arg(target);
         }
         cmd.current_dir(&work_dir);
-        // Doorstop marks a process it has loaded into with DOORSTOP_* variables
-        // and skips any process that already has them. Inherited (a launcher
-        // started from inside the game, say), the game would start unmodded.
         for (name, _) in std::env::vars_os() {
-            if name.to_string_lossy().to_ascii_uppercase().starts_with("DOORSTOP_") {
+            if blocks_receos(&name.to_string_lossy()) {
                 cmd.env_remove(name);
             }
         }
@@ -1627,7 +1691,28 @@ mod vanilla_game_folder_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_room_name;
+    use super::{blocks_receos, is_bepinex_output_log, is_bepinex_start_log, valid_room_name};
+
+    #[test]
+    fn only_the_variables_that_stop_rec_eos_are_dropped() {
+        assert!(blocks_receos("COR_ENABLE_PROFILING"));
+        assert!(blocks_receos("cor_enable_profiling"));
+        assert!(blocks_receos("DOORSTOP_INITIALIZED"));
+        assert!(!blocks_receos("COR_PROFILER"));
+        assert!(!blocks_receos("CORECLR_ENABLE_PROFILING"));
+        assert!(!blocks_receos("PATH"));
+    }
+
+    #[test]
+    fn bepinex_start_logs_are_known_by_name() {
+        for name in ["ErrorLog.log", "LogOutput.log", "LogOutput.1.log", "logoutput.log", "LogOutput.log.1"] {
+            assert!(is_bepinex_start_log(name), "{name}");
+        }
+        assert!(!is_bepinex_output_log("ErrorLog.log"));
+        for name in ["config", "LogOutput", "RecEOS-http.log", "LogOutput.txt"] {
+            assert!(!is_bepinex_start_log(name), "{name}");
+        }
+    }
 
     #[test]
     fn room_names_are_plain() {
