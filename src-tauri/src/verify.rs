@@ -1285,13 +1285,13 @@ pub fn receos_strays_in(client_dir: &str) -> Option<Vec<String>> {
 #[tauri::command]
 pub async fn receos_set_aside_strays(app: tauri::AppHandle, reset_bepinex: Option<bool>) -> Value {
     let reset_bepinex = reset_bepinex.unwrap_or(false);
-    if game::game_running(&app) || game::rec_room_running() {
-        return json!({ "success": false, "error": "Close the game first." });
-    }
     let client_dir = match installed_client_dir(&app, Network::RecEos) {
         Ok(dir) => dir,
         Err(e) => return json!({ "success": false, "error": e }),
     };
+    if game::client_state(Path::new(&client_dir)) != game::ClientState::NotRunning {
+        return json!({ "success": false, "error": "Close Rec EOS first." });
+    }
     let result = tokio::task::spawn_blocking(move || set_aside_strays(Path::new(&client_dir), reset_bepinex))
         .await
         .unwrap_or_else(|e| Err(e.to_string()));

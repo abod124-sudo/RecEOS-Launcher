@@ -189,6 +189,7 @@ pub fn run() {
             stella::stella_update_patch,
             receos::receos_patch_status,
             receos::receos_update_patch,
+            receos::receos_close_leftover,
             receos::receos_server_status,
             receos_social::receos_auth_status,
             receos_social::receos_login,

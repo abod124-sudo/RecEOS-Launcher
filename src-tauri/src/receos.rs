@@ -32,6 +32,7 @@ use tauri::{Emitter, Manager};
 
 use crate::config::{self, Network};
 use crate::download::sha256_of;
+use crate::game::ClientState;
 
 /// The Rec EOS game server. `/v1/version`, `/updates/*` and `/web/*` are open
 /// without signing in.
@@ -69,6 +70,11 @@ const MOD_DLL: &str = "BepInEx/plugins/RecEOS.dll";
 const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 const PROGRESS_EVENT: &str = "receos-patch-progress";
+
+const CLOSE_FIRST: &str = "Close Rec EOS before updating.";
+
+/// How long an update waits for a file another program is using.
+const HELD_FILE_WAIT: Duration = Duration::from_secs(60);
 
 static UPDATING: AtomicBool = AtomicBool::new(false);
 
@@ -429,9 +435,15 @@ pub async fn receos_patch_status(app: tauri::AppHandle) -> Value {
 
 /// Install the current Rec EOS release: what the UPDATE button runs.
 ///
-/// Emits `receos-patch-progress` `{ phase, pct }` for the progress bar.
+/// Emits `receos-patch-progress` `{ phase, pct }` for the progress bar, and
+/// `{ phase: "waiting", file }` while another program holds one of the files.
+/// `leftover` in the answer is the id of a Rec EOS process the player can't
+/// see: they are asked whether to close it ([`receos_close_leftover`]).
 #[tauri::command]
 pub async fn receos_update_patch(app: tauri::AppHandle) -> Value {
+    if let ClientState::Leftover(pid) = crate::game::client_state(&client_dir(&app)) {
+        return json!({ "success": false, "error": CLOSE_FIRST, "leftover": pid });
+    }
     match update_patch(&app).await {
         Ok(build) => json!({ "success": true, "build": build }),
         Err(e) => {
@@ -441,16 +453,26 @@ pub async fn receos_update_patch(app: tauri::AppHandle) -> Value {
     }
 }
 
+/// The player's yes to closing what is left of a Rec EOS that crashed or
+/// hangs. True when it is gone.
+#[tauri::command(async)]
+pub fn receos_close_leftover(app: tauri::AppHandle) -> bool {
+    crate::game::close_leftover(&client_dir(&app))
+}
+
 pub(crate) async fn update_patch(app: &tauri::AppHandle) -> Result<u64, String> {
     if UPDATING.swap(true, Ordering::SeqCst) {
         return Err("An update is already running.".into());
     }
     let _guard = UpdatingGuard;
-    // The running game has RecEOS.dll loaded; it updates itself in-game anyway.
-    if crate::game::game_running(app) || crate::game::rec_room_running() {
-        return Err("Close the game before updating.".into());
-    }
     let dir = client_dir(app);
+    // The running game has RecEOS.dll loaded; it updates itself in-game anyway.
+    // Only this folder's game: any other Rec Room (the official one, another
+    // revival's) has none of these files open, and players who had one running
+    // were told to close a game they didn't have open.
+    if crate::game::client_state(&dir) != ClientState::NotRunning {
+        return Err(CLOSE_FIRST.into());
+    }
     if !dir.join("RecRoom.exe").is_file() {
         return Err("Download the Rec EOS client first.".into());
     }
@@ -517,6 +539,22 @@ pub(crate) async fn update_patch(app: &tauri::AppHandle) -> Result<u64, String> 
         done += f.size;
     }
 
+    // Before the first file is replaced, so that a file which stays in use
+    // leaves the installed build whole.
+    let mut held = held_file(&dir, &need);
+    let waiting_since = std::time::Instant::now();
+    while let Some(file) = &held {
+        if crate::game::client_state(&dir) != ClientState::NotRunning {
+            return Err(CLOSE_FIRST.into());
+        }
+        if waiting_since.elapsed() >= HELD_FILE_WAIT {
+            return Err(format!("Another program is still using {file}, so nothing was changed. Restart the PC, then update again."));
+        }
+        let _ = app.emit(PROGRESS_EVENT, json!({ "phase": "waiting", "file": file }));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        held = held_file(&dir, &need);
+    }
+
     let _ = app.emit(PROGRESS_EVENT, json!({ "phase": "install", "pct": 97 }));
     let place_dir = dir.clone();
     let installed_count = need.len();
@@ -542,8 +580,20 @@ pub(crate) async fn update_patch(app: &tauri::AppHandle) -> Result<u64, String> 
             // the staging folder may be on another drive.
             let tmp = target.with_extension("receos-new");
             std::fs::copy(src, &tmp).map_err(|e| format!("Couldn't install {}: {e}", f.path))?;
-            if let Err(e) = std::fs::rename(&tmp, &target) {
+            // An antivirus reads each new file for a moment, so a few tries.
+            let mut placed = std::fs::rename(&tmp, &target);
+            for _ in 0..10 {
+                if !placed.as_ref().is_err_and(is_held) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                placed = std::fs::rename(&tmp, &target);
+            }
+            if let Err(e) = placed {
                 let _ = std::fs::remove_file(&tmp);
+                if is_held(&e) {
+                    return Err(format!("Couldn't install {}: another program is using it. Update again in a moment.", f.path));
+                }
                 return Err(format!("Couldn't install {}: {e}", f.path));
             }
         }
@@ -556,6 +606,29 @@ pub(crate) async fn update_patch(app: &tauri::AppHandle) -> Result<u64, String> 
     let _ = app.emit(PROGRESS_EVENT, json!({ "phase": "done", "pct": 100 }));
     crate::applog::backend("info", "Rec EOS", format!("Installed Rec EOS build {} ({} file(s)).", release.build, installed_count));
     Ok(release.build)
+}
+
+/// Whether `e` says another program has the file open.
+fn is_held(e: &std::io::Error) -> bool {
+    // ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
+    cfg!(target_os = "windows") && matches!(e.raw_os_error(), Some(32 | 33))
+}
+
+/// The first of `files` in `client_dir` that another program (an antivirus
+/// scanning it, a game that is still closing) keeps from being replaced. Any
+/// other trouble with a file is left for the install to report.
+fn held_file(client_dir: &Path, files: &[ReleaseFile]) -> Option<String> {
+    files
+        .iter()
+        .find(|f| {
+            let mut open = std::fs::OpenOptions::new();
+            open.write(true);
+            // Asks for what replacing it needs: to write and to delete.
+            #[cfg(target_os = "windows")]
+            std::os::windows::fs::OpenOptionsExt::access_mode(&mut open, 0x4001_0000); // GENERIC_WRITE | DELETE
+            open.open(client_dir.join(&f.path)).is_err_and(|e| is_held(&e))
+        })
+        .map(|f| f.path.clone())
 }
 
 struct RemoveDirOnDrop(PathBuf);
@@ -633,6 +706,31 @@ mod tests {
         assert_eq!(release.build, body["latest"].as_u64().unwrap());
         assert!(release.files.iter().any(|f| f.path == MOD_DLL));
         assert!(release.files.iter().any(|f| f.path.starts_with("UserLibs/")));
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_file_another_program_holds_is_found_until_it_lets_go() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("receos-held-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files: Vec<ReleaseFile> = ["new.dll", "free.dll", "held.dll"]
+            .map(|path| ReleaseFile { path: path.into(), ..fixture_file() })
+            .into();
+        std::fs::write(dir.join("free.dll"), b"x").unwrap();
+        std::fs::write(dir.join("held.dll"), b"x").unwrap();
+        assert_eq!(held_file(&dir, &files), None);
+        // As a scanner opens it: others may read, not write or delete.
+        let scan = std::fs::OpenOptions::new().read(true).share_mode(1).open(dir.join("held.dll")).unwrap();
+        assert_eq!(held_file(&dir, &files).as_deref(), Some("held.dll"));
+        drop(scan);
+        assert_eq!(held_file(&dir, &files), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "windows")]
+    fn fixture_file() -> ReleaseFile {
+        parse_release(&fixture()).unwrap().unwrap().files.remove(0)
     }
 
     #[test]

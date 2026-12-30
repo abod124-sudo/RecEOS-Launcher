@@ -2129,6 +2129,28 @@
     </div>
   </div>
 
+  <!-- A Rec EOS left running without a window, in the way of its update -->
+  <div class="modal-overlay" id="leftoverGameModal" style="display:none">
+    <div class="modal-box">
+      <div class="modal-titlebar">
+        <span class="modal-title">⚠ REC EOS IS STILL RUNNING</span>
+        <button class="modal-close-btn" id="leftoverGameModalClose">✕</button>
+      </div>
+      <div class="modal-body">
+        <p style="font-size: 13px; line-height: 1.5; color: var(--text); font-weight: bold;">
+          Rec EOS is still running in the background. Close it and update?
+        </p>
+        <p style="font-size: 12px; line-height: 1.4; color: var(--text-muted); margin-top: 8px;">
+          It has no window on screen, or it stopped answering (<span id="leftoverGameProcess">RecRoom.exe</span>). If you only just started it, give it a minute first. Other games aren't touched.
+        </p>
+      </div>
+      <div class="modal-footer">
+        <button class="modal-btn modal-btn-secondary" id="leftoverGameCancelBtn">Cancel</button>
+        <button class="modal-btn modal-btn-primary" id="leftoverGameConfirmBtn">Close and Update</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Exclude AV Warning Modal -->
   <div class="modal-overlay" id="excludeAvModal" style="display:none">
     <div class="modal-box">
