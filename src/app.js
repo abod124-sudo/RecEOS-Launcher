@@ -9039,13 +9039,52 @@ function applyReceosAuth(player, { expired = false } = {}) {
   if (document.querySelector('#tab-chats.active')) loadChatThreads();
 }
 
-async function refreshReceosAuth() {
-  try {
-    const s = await window.radium.receosAuthStatus();
-    if (s?.authenticated) applyReceosAuth(s.player);
-    else if (!s?.hasSession) applyReceosAuth(null, { expired: s?.reason === 'expired' });
-  } catch (e) {}
+// A start with no way to the server (the launcher opening with Windows before
+// the network is up) keeps asking until it gets an answer. Until 4.1.3 it asked
+// once, and stayed signed out with no pop-ups until the launcher was restarted.
+let receosAuthTimer = null;
+let receosAuthAsking = false;
+let receosAuthTries = 0;
+let receosAuthAt = 0;
+
+/// Seconds to the next try: 5, 10, 20... up to 5 minutes, each up to half as
+/// long again at random, so launchers don't all come back at the same moment.
+function receosAuthWait(tries, random = Math.random()) {
+  return Math.min(300, 5 * 2 ** Math.min(tries, 10)) * (1 + random / 2);
 }
+
+async function refreshReceosAuth() {
+  if (receosAuthAsking || receosPlayer) return;
+  clearTimeout(receosAuthTimer);
+  receosAuthTimer = null;
+  receosAuthAsking = true;
+  receosAuthAt = Date.now();
+  let s = null;
+  try { s = await window.radium.receosAuthStatus(); } catch (e) {}
+  receosAuthAsking = false;
+  if (receosPlayer) return; // signed in by hand meanwhile
+  if (s?.authenticated) {
+    // The sign-in window, opened while it couldn't get through, has no more use.
+    if (receosAuthTries && $('receosLoginModal').style.display === 'flex') closeReceosLogin();
+    receosAuthTries = 0;
+    applyReceosAuth(s.player);
+  } else if (s && !s.hasSession) {
+    receosAuthTries = 0;
+    applyReceosAuth(null, { expired: s.reason === 'expired' });
+  } else {
+    if (!receosAuthTries) addLog("Couldn't reach Rec EOS to sign you in. Trying again until it answers.", 'warn', 'account');
+    receosAuthTimer = setTimeout(refreshReceosAuth, receosAuthWait(receosAuthTries++) * 1000);
+  }
+}
+
+/// The network is back, or the player is looking at the launcher: no point in
+/// waiting for the next try. Only when one is due, and not twice in 5 seconds.
+function hurryReceosAuth() {
+  if (receosAuthTimer && Date.now() - receosAuthAt > 5000) refreshReceosAuth();
+}
+window.addEventListener('online', hurryReceosAuth);
+window.addEventListener('focus', hurryReceosAuth);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) hurryReceosAuth(); });
 
 /// A call answered "Sign in to Rec EOS.": the token is gone (the backend has
 /// already forgotten it).
