@@ -1,0 +1,23 @@
+{
+  "server": {
+    "success": true,
+    "messages": [{ "id": 101, "fromId": 7002, "type": 4, "data": "", "roomId": 0, "sentAt": "2026-12-31T08:00:00Z" }],
+    "chat": [{ "chatMessageId": 501, "chatThreadId": 9, "senderPlayerId": 7002, "contents": "{\"Type\":0,\"Version\":1,\"Data\":\"hi\"}", "timeSent": "2026-12-31T08:00:01Z" }],
+    "messageCursor": 101,
+    "chatCursor": 501,
+    "players": { "7002": { "accountId": 7002, "username": "testfriend", "displayName": "Test Friend", "profileImage": "" } }
+  },
+  "page": {
+    "notifications": [{
+      "id": "101-2026-12-31T08:00:00Z", "messageId": 101, "type": 4,
+      "senderId": 7002, "senderName": "testfriend", "senderDisplay": "Test Friend", "senderAvatar": "",
+      "roomId": 0, "message": null, "sentTime": "2026-12-31T08:00:00Z"
+    }],
+    "chat": [{
+      "id": 501, "threadId": 9, "senderId": 7002, "senderName": "testfriend", "senderDisplay": "Test Friend",
+      "text": "hi", "isText": true, "sentTime": "2026-12-31T08:00:01Z"
+    }],
+    "messageCursor": 101,
+    "chatCursor": 501
+  }
+}

@@ -480,6 +480,8 @@ function withoutBackdrop(cfg) {
     minimize: () => appWindow.minimize(),
     maximize: () => appWindow.toggleMaximize(),
     close:    () => appWindow.close(),
+    /// Whether the window itself is open, neither minimized nor in the tray.
+    windowOpen: async () => (await appWindow.isVisible()) && !(await appWindow.isMinimized()),
 
     // Config. The glass backdrop can be a 1.4 MB data URI, so it is left out
     // of every whole-config save (the backend keeps the stored one) and is
@@ -9037,13 +9039,52 @@ function applyReceosAuth(player, { expired = false } = {}) {
   if (document.querySelector('#tab-chats.active')) loadChatThreads();
 }
 
-async function refreshReceosAuth() {
-  try {
-    const s = await window.radium.receosAuthStatus();
-    if (s?.authenticated) applyReceosAuth(s.player);
-    else if (!s?.hasSession) applyReceosAuth(null, { expired: s?.reason === 'expired' });
-  } catch (e) {}
+// A start with no way to the server (the launcher opening with Windows before
+// the network is up) keeps asking until it gets an answer. Until 4.1.3 it asked
+// once, and stayed signed out with no pop-ups until the launcher was restarted.
+let receosAuthTimer = null;
+let receosAuthAsking = false;
+let receosAuthTries = 0;
+let receosAuthAt = 0;
+
+/// Seconds to the next try: 5, 10, 20... up to 5 minutes, each up to half as
+/// long again at random, so launchers don't all come back at the same moment.
+function receosAuthWait(tries, random = Math.random()) {
+  return Math.min(300, 5 * 2 ** Math.min(tries, 10)) * (1 + random / 2);
 }
+
+async function refreshReceosAuth() {
+  if (receosAuthAsking || receosPlayer) return;
+  clearTimeout(receosAuthTimer);
+  receosAuthTimer = null;
+  receosAuthAsking = true;
+  receosAuthAt = Date.now();
+  let s = null;
+  try { s = await window.radium.receosAuthStatus(); } catch (e) {}
+  receosAuthAsking = false;
+  if (receosPlayer) return; // signed in by hand meanwhile
+  if (s?.authenticated) {
+    // The sign-in window, opened while it couldn't get through, has no more use.
+    if (receosAuthTries && $('receosLoginModal').style.display === 'flex') closeReceosLogin();
+    receosAuthTries = 0;
+    applyReceosAuth(s.player);
+  } else if (s && !s.hasSession) {
+    receosAuthTries = 0;
+    applyReceosAuth(null, { expired: s.reason === 'expired' });
+  } else {
+    if (!receosAuthTries) addLog("Couldn't reach Rec EOS to sign you in. Trying again until it answers.", 'warn', 'account');
+    receosAuthTimer = setTimeout(refreshReceosAuth, receosAuthWait(receosAuthTries++) * 1000);
+  }
+}
+
+/// The network is back, or the player is looking at the launcher: no point in
+/// waiting for the next try. Only when one is due, and not twice in 5 seconds.
+function hurryReceosAuth() {
+  if (receosAuthTimer && Date.now() - receosAuthAt > 5000) refreshReceosAuth();
+}
+window.addEventListener('online', hurryReceosAuth);
+window.addEventListener('focus', hurryReceosAuth);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) hurryReceosAuth(); });
 
 /// A call answered "Sign in to Rec EOS.": the token is gone (the backend has
 /// already forgotten it).
@@ -9600,14 +9641,19 @@ async function pollReceosOnce() {
   const first = !receosCursors;
   receosCursors = { message: res.messageCursor, chat: res.chatCursor };
   if (first) return;
+  // New notices (an invite, a friend request) pop up from this answer: with
+  // the launcher minimized or behind something, nothing else brings them.
+  // Before the bell's first list there is nothing to tell new from old by.
+  const bell = notifSources.receos;
+  if (res.notifications?.length && bell.announced) announceNewNotifs(bell, res.notifications);
   // New chat or a new notice: the bell's list (its fetch also reloads the chat
   // list) is read again, only now.
-  if (res.messages?.length || res.chat?.length) await loadNotifications(notifSources.receos);
+  if (res.notifications?.length || res.chat?.length) await loadNotifications(bell);
   if (!res.chat?.length) return;
   // New messages go into the open chat whether or not the window has focus
   // (the game is usually in front); they only count as read once it does.
   const chatTabOpen = document.querySelector('#tab-chats.active') && activeNetwork === 'receos';
-  const looking = chatTabOpen && document.hasFocus();
+  const looking = chatTabOpen && await launcherInFront();
   const known = new Set(chatMessagesShown.map(m => m.id));
   const intoOpen = chatTabOpen ? res.chat.filter(m => m.threadId === chatOpenId && !known.has(m.id)) : [];
   if (intoOpen.length) {
@@ -10198,16 +10244,24 @@ function notifPrefs() {
   };
 }
 
+/// Whether the player has the launcher in front of them. The page alone can't
+/// say: minimized or in the tray it still counts as visible, and it can keep
+/// its focus, so the window is asked too.
+async function launcherInFront() {
+  if (!document.hasFocus()) return false;
+  try { return await window.radium.windowOpen(); } catch (e) { return true; }
+}
+
 /// Show new notifications in the desktop pop-up, and play the chime once for
 /// the batch. Skipped while the game is running (a topmost window over a
 /// full-screen game can knock it out of full screen), and while the launcher
 /// is in front with its notification list open, which already shows them.
-function deliverNotifPops(src, list, { force = false } = {}) {
+async function deliverNotifPops(src, list, { force = false } = {}) {
   const prefs = notifPrefs();
   if (!force) {
     if (!prefs.popups || isGameRunning) return;
     const listOpen = !$('vanillaNotifsPanel')?.hidden && panelSource === src;
-    if (listOpen && document.hasFocus()) return;
+    if (listOpen && await launcherInFront()) return;
   }
 
   // At most NOTIF_POP_MAX cards: the newest, led by an "N more" card.
