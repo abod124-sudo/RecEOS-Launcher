@@ -165,22 +165,26 @@ fn any_process_running(images: &[&str]) -> bool {
 /// switches, and turning PLAY into a Stop Game that closed the other game.
 #[cfg(target_os = "windows")]
 fn client_running(images: &[&str], dirs: &[String]) -> bool {
+    find_process(images, |pid| runs_from(pid, dirs))
+}
+
+/// Whether process `pid` runs from inside one of `dirs`.
+#[cfg(target_os = "windows")]
+fn runs_from(pid: u32, dirs: &[String]) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
-    find_process(images, |pid| {
-        // SAFETY: a null handle is checked for, and a real one is closed
-        // straight after the query.
-        unsafe {
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if handle.is_null() {
-                return false;
-            }
-            let inside = process_image_path(handle).is_some_and(|exe| in_client_dirs(&exe, dirs));
-            let _ = CloseHandle(handle);
-            inside
+    // SAFETY: a null handle is checked for, and a real one is closed
+    // straight after the query.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
         }
-    })
+        let inside = process_image_path(handle).is_some_and(|exe| in_client_dirs(&exe, dirs));
+        let _ = CloseHandle(handle);
+        inside
+    }
 }
 
 /// The full path of the executable behind a process handle, which must carry
@@ -284,9 +288,105 @@ fn client_running(images: &[&str], _dirs: &[String]) -> bool {
     crate::linux::game_running(images, true)
 }
 
+/// What runs from one client folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientState {
+    /// Nothing the launcher can tell is this client's.
+    NotRunning,
+    /// The game, with a window that answers.
+    Open,
+    /// Only a game process (its id) with no window on screen, or one that
+    /// stopped answering: what a crash can leave behind, which the player
+    /// can't see to close.
+    Leftover(u32),
+}
+
+/// Whether the game in `dir`, and only that one, is running. A Rec Room from
+/// anywhere else doesn't count, nor does one Windows won't tell the folder of.
+#[cfg(target_os = "windows")]
+pub fn client_state(dir: &Path) -> ClientState {
+    let dirs = [dir.to_string_lossy().to_string()];
+    let mut state = ClientState::NotRunning;
+    // On past a leftover: another of its processes may have the window.
+    for pid in client_pids(&GAME_EXES, &dirs) {
+        if has_live_window(pid) {
+            return ClientState::Open;
+        }
+        state = ClientState::Leftover(pid);
+    }
+    state
+}
+
+/// Linux: the client's own processes; whether a window is up isn't known.
+#[cfg(not(target_os = "windows"))]
+pub fn client_state(dir: &Path) -> ClientState {
+    if crate::linux::client_running_in(dir) { ClientState::Open } else { ClientState::NotRunning }
+}
+
+/// The ids of every process named in `images` that runs from inside `dirs`.
+#[cfg(target_os = "windows")]
+fn client_pids(images: &[&str], dirs: &[String]) -> Vec<u32> {
+    let mut pids = Vec::new();
+    find_process(images, |pid| {
+        if runs_from(pid, dirs) {
+            pids.push(pid);
+        }
+        false
+    });
+    pids
+}
+
+/// Whether process `pid` has a window on screen that still answers Windows.
+#[cfg(target_os = "windows")]
+fn has_live_window(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible,
+    };
+
+    struct Search {
+        pid: u32,
+        found: bool,
+    }
+    unsafe extern "system" fn look(window: HWND, search: LPARAM) -> BOOL {
+        // SAFETY: `search` is the `Search` below, alive for the whole call.
+        let search = unsafe { &mut *(search as *mut Search) };
+        let mut owner = 0u32;
+        unsafe { GetWindowThreadProcessId(window, &mut owner) };
+        if owner == search.pid && unsafe { IsWindowVisible(window) != 0 && IsHungAppWindow(window) == 0 } {
+            search.found = true;
+            return 0; // Seen enough.
+        }
+        1
+    }
+    let mut search = Search { pid, found: false };
+    // SAFETY: EnumWindows calls `look` before it returns, never after.
+    unsafe { EnumWindows(Some(look), &mut search as *mut Search as LPARAM) };
+    search.found
+}
+
+/// Close what is left of the game in `dir` (see [`ClientState::Leftover`]),
+/// and wait for it to be gone. Never a game with a window that answers, and
+/// never one from another folder. True when nothing is left.
+pub fn close_leftover(dir: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let dirs = [dir.to_string_lossy().to_string()];
+        terminate_client_processes(&GAME_EXES, &dirs, |pid| !has_live_window(pid));
+        for _ in 0..50 {
+            if client_state(dir) == ClientState::NotRunning {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    client_state(dir) == ClientState::NotRunning
+}
+
 /// Terminate every running process with one of the given image names that
 /// runs from inside one of `dirs` — see [`client_running`] for why the folder
-/// matters. Returns the number that were asked to stop.
+/// matters — and that `wanted` agrees to. Returns the number that were asked
+/// to stop.
 ///
 /// Walks the same snapshot as [`client_running`] instead of spawning
 /// `taskkill.exe` once per name. `taskkill` was resolved by bare name, so it
@@ -295,7 +395,7 @@ fn client_running(images: &[&str], _dirs: &[String]) -> bool {
 /// handle calls do. This also stops Stop Game from creating hidden console
 /// processes, which is the pattern antivirus heuristics flag.
 #[cfg(target_os = "windows")]
-fn terminate_client_processes(images: &[&str], dirs: &[String]) -> u32 {
+fn terminate_client_processes(images: &[&str], dirs: &[String], wanted: impl Fn(u32) -> bool) -> u32 {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
@@ -311,7 +411,7 @@ fn terminate_client_processes(images: &[&str], dirs: &[String]) -> u32 {
             let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if !handle.is_null() {
                 let ours = process_image_path(handle).is_some_and(|exe| in_client_dirs(&exe, dirs));
-                if ours && TerminateProcess(handle, 1) != 0 {
+                if ours && wanted(pid) && TerminateProcess(handle, 1) != 0 {
                     killed += 1;
                 }
                 let _ = CloseHandle(handle);
@@ -320,11 +420,6 @@ fn terminate_client_processes(images: &[&str], dirs: &[String]) -> u32 {
         false
     });
     killed
-}
-
-#[cfg(not(target_os = "windows"))]
-fn terminate_client_processes(_images: &[&str], _dirs: &[String]) -> u32 {
-    0
 }
 
 /// Read a `REG_DWORD` value, or `None` if the key, the value or the type isn't
@@ -1424,7 +1519,7 @@ pub fn kill_game(app: tauri::AppHandle) -> bool {
     // and pidfds, so a reused PID or another Steam game cannot be targeted.
     #[cfg(target_os = "windows")]
     {
-        terminate_client_processes(&GAME_EXES, &client_dirs(&app));
+        terminate_client_processes(&GAME_EXES, &client_dirs(&app), |_| true);
         true
     }
     #[cfg(not(target_os = "windows"))]
@@ -1586,7 +1681,63 @@ mod game_monitor_tests {
 
 #[cfg(all(test, target_os = "windows"))]
 mod process_snapshot_tests {
-    use super::{any_process_running, client_running, image_name_matches};
+    use super::{any_process_running, client_running, client_state, close_leftover, image_name_matches, ClientState, GAME_EXES};
+
+    /// A `RecRoom.exe` with no window, in its own folder: Windows' ping under
+    /// the game's name. Gone, folder and all, when dropped.
+    struct StandIn {
+        dir: std::path::PathBuf,
+        child: std::process::Child,
+    }
+    impl StandIn {
+        fn start(tag: &str) -> Self {
+            use std::os::windows::process::CommandExt;
+            let dir = std::env::temp_dir().join(format!("receos-standin-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("folder");
+            let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot")).join("System32");
+            let exe = dir.join("RecRoom.exe");
+            std::fs::copy(system.join("PING.EXE"), &exe).expect("copy");
+            let child = std::process::Command::new(&exe)
+                .args(["-n", "120", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .spawn()
+                .expect("start");
+            Self { dir, child }
+        }
+    }
+    impl Drop for StandIn {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Another Rec Room (the official one, another revival's) on the PC made
+    /// the update say "Close the game" to players who had no Rec EOS open.
+    #[test]
+    fn a_rec_room_from_another_folder_is_not_this_client() {
+        let mut other = StandIn::start("other");
+        let ours = std::env::temp_dir().join(format!("receos-standin-ours-{}", std::process::id()));
+        std::fs::create_dir_all(&ours).expect("folder");
+        assert!(any_process_running(&GAME_EXES), "the name alone, which the update went by");
+        assert_eq!(client_state(&ours), ClientState::NotRunning);
+        // And it isn't ours to close.
+        assert!(close_leftover(&ours));
+        assert!(other.child.try_wait().expect("wait").is_none(), "the other game plays on");
+        let _ = std::fs::remove_dir_all(&ours);
+    }
+
+    #[test]
+    fn a_leftover_of_this_client_is_named_and_closed() {
+        let mut left = StandIn::start("left");
+        assert_eq!(client_state(&left.dir), ClientState::Leftover(left.child.id()));
+        assert!(close_leftover(&left.dir));
+        assert_eq!(client_state(&left.dir), ClientState::NotRunning);
+        assert!(left.child.wait().is_ok_and(|s| s.code() == Some(1)), "closed by the launcher");
+    }
 
     /// A process counts as the launcher's game only when it runs from one of
     /// the client folders. Official Rec Room is `RecRoom.exe` too, and matching

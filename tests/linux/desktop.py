@@ -548,6 +548,9 @@ def main():
         driver = Driver(args.application.resolve(), args.output)
         assert driver.invoke("check_game_running") is True
         record("Launcher restart recovers an already-running owned process")
+        refused = driver.invoke("receos_update_patch")
+        assert not refused["success"] and refused["error"] == "Close Rec EOS before updating.", refused
+        assert fixtures[0].poll() is None, "The update closed the game"
         wait(lambda: driver.js("return isGameRunning"), "frontend running state after restart")
         # Allow the documented two-second monitor to observe this process
         # before stopping it; then require the actual exit event in the UI.
@@ -559,6 +562,16 @@ def main():
         wait(lambda: driver.invoke("check_game_running") is False, "game exit state")
         wait(lambda: driver.js("return !isGameRunning"), "frontend receives native game-closed event")
         record("Real process discovery and Stop preserve unrelated prefixes and client paths")
+        # Players with another Rec Room open were told to close Rec EOS. The
+        # client is moved away so that the update stops at its next check
+        # instead of downloading a release into this fixture.
+        away = image.with_name("away.bin")
+        image.rename(away)
+        assert fixtures[2].poll() is None, "The other Rec Room is not running"
+        other_open = driver.invoke("receos_update_patch")
+        assert other_open["error"] == "Download the Rec EOS client first.", other_open
+        away.rename(image)
+        record("Only the Rec EOS being updated blocks its update, not another Rec Room")
         for child in fixtures[1:]:
             child.terminate()
             child.wait(timeout=5)

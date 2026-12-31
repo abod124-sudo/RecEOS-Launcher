@@ -575,6 +575,7 @@ function withoutBackdrop(cfg) {
     // The Rec EOS mod: whether it needs an UPDATE, and running one.
     receosPatchStatus: () => invoke('receos_patch_status'),
     receosUpdatePatch: () => invoke('receos_update_patch'),
+    receosCloseLeftover: () => invoke('receos_close_leftover'),
     onReceosPatchProgress: async (cb) => {
       if (unlistenMap['receos-patch-progress']) unlistenMap['receos-patch-progress']();
       unlistenMap['receos-patch-progress'] = await listen('receos-patch-progress', (event) => cb(event.payload));
@@ -4639,7 +4640,8 @@ async function runStellaPatchUpdate({ beforePlay = false } = {}) {
   const net = activeNetwork;
   if (stellaPatchUpdating || !networkInfo(net).hasPatch) return false;
   const name = net === 'receos' ? 'Rec EOS' : 'Stella';
-  if (isGameRunning || (isGameLaunching && !beforePlay)) {
+  // Rec EOS: the backend looks for the copy it is about to update, and says so.
+  if ((isGameRunning && net !== 'receos') || (isGameLaunching && !beforePlay)) {
     toast('Close the game before updating.', 'warn', 4000);
     return false;
   }
@@ -4679,6 +4681,11 @@ async function runStellaPatchUpdate({ beforePlay = false } = {}) {
     if (net === 'receos') addLog(`Rec EOS updated to build ${result.build}.`, 'ok', 'install');
     else addLog(`Stella updated (patch ${String(result.sha256).slice(0, 12)}…${result.pinned ? ', a checked build' : ''}).`, 'ok', 'install');
     toast(`${name} is up to date.`, 'ok', 3000);
+  } else if (result?.leftover) {
+    addLog(`Rec EOS is still running (RecRoom.exe, process ${result.leftover}), but has no window or stopped answering. Asking whether to close it...`, 'warn', 'install');
+    const process = $('leftoverGameProcess');
+    if (process) process.textContent = `RecRoom.exe, process ${result.leftover}`;
+    showModal(leftoverGameModal);
   } else {
     const err = result?.error || 'Unknown error';
     addLog(`${name} update failed: ${err}`, 'error', 'install');
@@ -4689,6 +4696,29 @@ async function runStellaPatchUpdate({ beforePlay = false } = {}) {
 }
 
 $('btnStellaUpdate')?.addEventListener('click', () => runStellaPatchUpdate());
+
+// A Rec EOS that crashed or hangs, in the way of its update: closed only on
+// the player's yes, and the update goes on by itself.
+const leftoverGameModal = $('leftoverGameModal');
+const closeLeftoverGameModal = () => hideModal(leftoverGameModal);
+$('leftoverGameCancelBtn')?.addEventListener('click', closeLeftoverGameModal);
+$('leftoverGameModalClose')?.addEventListener('click', closeLeftoverGameModal);
+leftoverGameModal?.addEventListener('click', (e) => {
+  if (e.target === leftoverGameModal) closeLeftoverGameModal();
+});
+$('leftoverGameConfirmBtn')?.addEventListener('click', async () => {
+  closeLeftoverGameModal();
+  addLog('Closing the Rec EOS that was left running...', 'info', 'install');
+  let closed = false;
+  try { closed = await window.radium?.receosCloseLeftover(); } catch (e) { addLog(String(e), 'warn', 'install'); }
+  if (!closed) {
+    addLog("Windows couldn't close the Rec EOS that was left running.", 'error', 'install');
+    toast("Windows couldn't close Rec EOS. Restart the PC, then press UPDATE.", 'error', 8000);
+    return;
+  }
+  setGameRunning(false);
+  runStellaPatchUpdate();
+});
 
 /// How long PLAY waits on Rec EOS's update server before starting anyway.
 const RECEOS_PLAY_CHECK_MS = 8000;
@@ -4891,7 +4921,13 @@ async function receosLoaderBeforePlay() {
 
 function onPatchProgress(p) {
   if (!stellaPatchUpdating || !p) return;
-  if (p.phase === 'download') setStellaUpdateProgress('UPDATING', p.pct || 0);
+  if (p.phase === 'waiting') {
+    const t = $('stellaUpdateTitle');
+    if (t?.textContent === 'WAITING') return;
+    if (t) t.textContent = 'WAITING';
+    addLog(`Another program is using ${p.file}. Waiting for it to finish...`, 'warn', 'install');
+    toast("Another program, often the antivirus, is using one of Rec EOS's files. The update goes on by itself once it's done.", 'warn', 8000);
+  } else if (p.phase === 'download') setStellaUpdateProgress('UPDATING', p.pct || 0);
   else if (p.phase === 'install') setStellaUpdateProgress('INSTALLING', p.pct || 99);
   else if (p.phase === 'done') setStellaUpdateProgress('INSTALLING', 100);
 }

@@ -1536,6 +1536,22 @@ pub fn game_running(images: &[&str], scoped: bool) -> bool {
     }
 }
 
+/// Whether a game this launcher started runs from inside `dir`.
+pub fn client_running_in(dir: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let dir = dir.to_string_lossy();
+        processes::list(&crate::game::GAME_EXES, true)
+            .iter()
+            .any(|p| crate::config::path_is_inside_dir(&p.exe.to_string_lossy(), &dir))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
 pub fn stop_games() -> bool {
     forget_launch();
     #[cfg(target_os = "linux")]
