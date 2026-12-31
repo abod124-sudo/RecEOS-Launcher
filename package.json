@@ -12,6 +12,7 @@
     "sign:update": "node scripts/sign-update.mjs",
     "build:linux": "node scripts/build.mjs --linux --target x86_64-unknown-linux-gnu --bundles appimage",
     "dev:linux": "node scripts/build.mjs --linux --dev --target x86_64-unknown-linux-gnu",
+    "test:ui": "node --test \"tests/ui/*.test.mjs\"",
     "prepare:proton-helper": "node scripts/prepare-linux.mjs --build-helper"
   },
   "devDependencies": {

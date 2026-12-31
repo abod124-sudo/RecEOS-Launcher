@@ -569,7 +569,8 @@ pub async fn receos_notifications(app: AppHandle) -> Result<Value, String> {
 
 /// What arrived since the cursors: `{ notifications, chat, messageCursor,
 /// chatCursor }`. Without cursors only the cursors come back, so the first
-/// look after starting doesn't pop up old things.
+/// look after starting doesn't pop up old things. The page reads these names
+/// (pollReceos in app.js); tests/ui/receos-updates.json holds both to them.
 #[tauri::command]
 pub async fn receos_updates(app: AppHandle, after_message_id: Option<i64>, after_chat_message_id: Option<i64>) -> Result<Value, String> {
     let mut path = "/launcher/updates".to_string();
@@ -581,7 +582,10 @@ pub async fn receos_updates(app: AppHandle, after_message_id: Option<i64>, after
     if let Some(c) = after_chat_message_id {
         path.push_str(&format!("{sep}afterChatMessageId={c}"));
     }
-    let data = call(&app, reqwest::Method::GET, &path, None).await?;
+    Ok(updates_answer(&call(&app, reqwest::Method::GET, &path, None).await?))
+}
+
+fn updates_answer(data: &Value) -> Value {
     let players = data["players"].clone();
     let notifications: Vec<Value> = data["messages"].as_array().cloned().unwrap_or_default().iter().map(|m| notification_row(m, &players)).collect();
     let chat: Vec<Value> = data["chat"]
@@ -591,12 +595,12 @@ pub async fn receos_updates(app: AppHandle, after_message_id: Option<i64>, after
         .iter()
         .map(|c| chat_message(c, &players))
         .collect();
-    Ok(json!({
+    json!({
         "notifications": notifications,
         "chat": chat,
         "messageCursor": data["messageCursor"],
         "chatCursor": data["chatCursor"],
-    }))
+    })
 }
 
 // ─── Chats ──────────────────────────────────────────────────────────────────
@@ -835,6 +839,13 @@ mod tests {
         assert_eq!(n["message"], "RecCenter");
         assert_eq!(n["senderName"], "Bob");
         assert_eq!(n["messageId"], 5);
+    }
+
+    /// tests/ui/notifications.test.mjs feeds the same answer to the page.
+    #[test]
+    fn updates_come_in_the_shape_the_page_reads() {
+        let shared: Value = serde_json::from_str(include_str!("../../tests/ui/receos-updates.json")).unwrap();
+        assert_eq!(updates_answer(&shared["server"]), shared["page"]);
     }
 
     #[test]

@@ -480,6 +480,8 @@ function withoutBackdrop(cfg) {
     minimize: () => appWindow.minimize(),
     maximize: () => appWindow.toggleMaximize(),
     close:    () => appWindow.close(),
+    /// Whether the window itself is open, neither minimized nor in the tray.
+    windowOpen: async () => (await appWindow.isVisible()) && !(await appWindow.isMinimized()),
 
     // Config. The glass backdrop can be a 1.4 MB data URI, so it is left out
     // of every whole-config save (the backend keeps the stored one) and is
@@ -9600,14 +9602,19 @@ async function pollReceosOnce() {
   const first = !receosCursors;
   receosCursors = { message: res.messageCursor, chat: res.chatCursor };
   if (first) return;
+  // New notices (an invite, a friend request) pop up from this answer: with
+  // the launcher minimized or behind something, nothing else brings them.
+  // Before the bell's first list there is nothing to tell new from old by.
+  const bell = notifSources.receos;
+  if (res.notifications?.length && bell.announced) announceNewNotifs(bell, res.notifications);
   // New chat or a new notice: the bell's list (its fetch also reloads the chat
   // list) is read again, only now.
-  if (res.messages?.length || res.chat?.length) await loadNotifications(notifSources.receos);
+  if (res.notifications?.length || res.chat?.length) await loadNotifications(bell);
   if (!res.chat?.length) return;
   // New messages go into the open chat whether or not the window has focus
   // (the game is usually in front); they only count as read once it does.
   const chatTabOpen = document.querySelector('#tab-chats.active') && activeNetwork === 'receos';
-  const looking = chatTabOpen && document.hasFocus();
+  const looking = chatTabOpen && await launcherInFront();
   const known = new Set(chatMessagesShown.map(m => m.id));
   const intoOpen = chatTabOpen ? res.chat.filter(m => m.threadId === chatOpenId && !known.has(m.id)) : [];
   if (intoOpen.length) {
@@ -10198,16 +10205,24 @@ function notifPrefs() {
   };
 }
 
+/// Whether the player has the launcher in front of them. The page alone can't
+/// say: minimized or in the tray it still counts as visible, and it can keep
+/// its focus, so the window is asked too.
+async function launcherInFront() {
+  if (!document.hasFocus()) return false;
+  try { return await window.radium.windowOpen(); } catch (e) { return true; }
+}
+
 /// Show new notifications in the desktop pop-up, and play the chime once for
 /// the batch. Skipped while the game is running (a topmost window over a
 /// full-screen game can knock it out of full screen), and while the launcher
 /// is in front with its notification list open, which already shows them.
-function deliverNotifPops(src, list, { force = false } = {}) {
+async function deliverNotifPops(src, list, { force = false } = {}) {
   const prefs = notifPrefs();
   if (!force) {
     if (!prefs.popups || isGameRunning) return;
     const listOpen = !$('vanillaNotifsPanel')?.hidden && panelSource === src;
-    if (listOpen && document.hasFocus()) return;
+    if (listOpen && await launcherInFront()) return;
   }
 
   // At most NOTIF_POP_MAX cards: the newest, led by an "N more" card.

@@ -119,6 +119,7 @@ Requires the [Rust toolchain](https://rustup.rs/) and Node.js.
 npm install
 npm run dev     # run the launcher
 npm run build   # produce the installer
+npm run test:ui
 cd src-tauri && cargo test
 ```
 
