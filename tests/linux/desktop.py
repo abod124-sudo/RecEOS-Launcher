@@ -568,8 +568,8 @@ def main():
         away = image.with_name("away.bin")
         image.rename(away)
         assert fixtures[2].poll() is None, "The other Rec Room is not running"
-        passed = driver.invoke("receos_update_patch")
-        assert passed["error"] == "Download the Rec EOS client first.", passed
+        other_open = driver.invoke("receos_update_patch")
+        assert other_open["error"] == "Download the Rec EOS client first.", other_open
         away.rename(image)
         record("Only the Rec EOS being updated blocks its update, not another Rec Room")
         for child in fixtures[1:]:
